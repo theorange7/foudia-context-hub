@@ -14,7 +14,7 @@ Early. The notebook works end to end against every storage adapter:
 - An audit chain per space, a content copy of every accepted write, and a start-up reconcile.
 - `hubctl`, which sets up an instance and administers it.
 
-Alert delivery and releases are not built yet. Browser sign-in is tested against a stand-in for GitHub, and not yet against the live service. `hubctl` provisions Cloudflare R2 only so far.
+Releases are not built yet. Browser sign-in is tested against a stand-in for GitHub, and not yet against the live service. `hubctl` provisions Cloudflare R2 only so far.
 
 ## Try it
 
@@ -45,6 +45,35 @@ go build -o hubctl ./cmd/hubctl
 To create the buckets with Terraform, run `hubctl provision --terraform`, then load each key with `hubctl storage-key`.
 
 `hubctl help` lists every command and the exit codes. The admin commands reach the running hub over a Unix socket in the config directory, which only its owner can open.
+
+## Get alerts
+
+The hub always writes alerts to its log. To get them in Telegram as well, create a bot with [@BotFather](https://t.me/BotFather), send the bot any message, and run:
+
+```
+./hubctl alerts
+./hubctl alerts --chat-id <chat-id>
+./hubctl alert-test
+```
+
+The first command reads the bot's token from standard input, hides what you type, and lists the chats that wrote to the bot. The second names yours. Restart the hub before the third, which sends every alert once and reports what Telegram answered.
+
+| Alert | Sent when |
+|---|---|
+| `signin_rejected` | Another GitHub account tried to sign in, or the sign-in failed |
+| `bad_credential` | A token is missing, unknown, revoked or at the wrong endpoint, or a used one came back |
+| `client_registered` | A client is seen for the first time |
+| `curator_signin` | The curator signed in |
+| `denial_burst` | One credential was denied 10 times within ten minutes |
+| `rate_spike` | One credential passed 300 requests in a minute, or all of them together passed 600 |
+| `chain_break` | An audit chain has a gap or an edit |
+| `storage_failure` | A storage call failed |
+| `lease_conflict` | A second hub found the lease taken, or a hub lost it |
+| `name_flagged` | A write contains one of `flag_words` |
+
+The first alert of a kind arrives at once. Repeats within ten minutes arrive as one count. Messages pass through Telegram's servers. They carry aliases, spaces and paths, and leave out where an enrolled agent runs and what it runs on.
+
+A credential that passes its limit gets a 429 until the next minute. The numbers are in the `limits` section of `hub.json`. When refused requests come in a flood, the log has a line for each, and the audit chain has the first ones and a count of the rest.
 
 ## Let clients sign in
 
