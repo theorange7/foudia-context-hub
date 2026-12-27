@@ -83,12 +83,12 @@ type GrantHolder struct {
 
 // Connection is an observed fact about a credential's use.
 type Connection struct {
-	CredentialID string
-	Alias        string
-	Address      string
-	ClientName   string
-	FirstSeen    time.Time
-	LastSeen     time.Time
+	CredentialID string    `json:"credential"`
+	Alias        string    `json:"alias"`
+	Address      string    `json:"address"`
+	ClientName   string    `json:"client_name,omitempty"`
+	FirstSeen    time.Time `json:"first_seen"`
+	LastSeen     time.Time `json:"last_seen"`
 }
 
 // EnrolRequest describes a credential to create.

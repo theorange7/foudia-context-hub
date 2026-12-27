@@ -29,9 +29,11 @@ type Record struct {
 	Tool       string    `json:"tool,omitempty"`
 	Event      string    `json:"event,omitempty"`
 	Path       string    `json:"path,omitempty"`
-	BaseFP     string    `json:"base_fingerprint,omitempty"`
-	NewFP      string    `json:"new_fingerprint,omitempty"`
-	Outcome    string    `json:"outcome"`
+	// Detail says what an instance event changed, such as a grant.
+	Detail  string `json:"detail,omitempty"`
+	BaseFP  string `json:"base_fingerprint,omitempty"`
+	NewFP   string `json:"new_fingerprint,omitempty"`
+	Outcome string `json:"outcome"`
 	// LastWrite is the sequence number of the newest write or remove record
 	// before this one, so a start-up can find it without walking the chain.
 	LastWrite uint64 `json:"last_write,omitempty"`

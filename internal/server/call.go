@@ -51,7 +51,8 @@ func addTool[In, Out any](h *Hub, srv *mcp.Server, endpoint string, tool *mcp.To
 			return nil, zero, errors.New("unauthenticated")
 		}
 		c := &call{h: h, tool: tool.Name, path: endpoint, caller: caller, start: h.opts.Now()}
-		h.opts.Identity.Observe(ctx, caller, address, "")
+		client, _ := req.Extra.TokenInfo.Extra[extraClient].(string)
+		h.opts.Identity.Observe(ctx, caller, address, client)
 
 		out, err := fn(ctx, c, in)
 		if c.outcome == "" {
@@ -137,6 +138,9 @@ func (c *call) open(ctx context.Context, slug, path string, need identity.Access
 	if !ok {
 		c.outcome = "not_found"
 		return nil, errNotFound
+	}
+	if need == identity.Write && c.h.paused.Load() {
+		return nil, c.refuse("paused", "the hub is paused and accepts no writes for now. Reads still work")
 	}
 	return sp, nil
 }

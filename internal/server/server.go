@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -63,6 +64,10 @@ type Options struct {
 	Logger      *slog.Logger
 	Now         func() time.Time
 	IdleTimeout time.Duration
+
+	// ClientAddressHeader names the header in which a local proxy or tunnel
+	// puts the caller's address. It is read only when the peer is loopback.
+	ClientAddressHeader string
 }
 
 // Hub serves one instance.
@@ -74,6 +79,7 @@ type Hub struct {
 	spaces     map[string]*notebook.Space
 	agent      *mcp.Server
 	curator    *mcp.Server
+	paused     atomic.Bool
 }
 
 // New builds a hub and opens its audit chains.
@@ -118,6 +124,10 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 			return nil, fmt.Errorf("server: space %s: %w", slug, err)
 		}
 		h.spaces[slug] = sp
+	}
+
+	if err := h.loadPaused(ctx); err != nil {
+		return nil, err
 	}
 
 	impl := &mcp.Implementation{Name: "context-hub", Version: opts.Version}
@@ -201,6 +211,7 @@ const refusalKey ctxKey = iota
 const (
 	extraCaller  = "hub.caller"
 	extraAddress = "hub.address"
+	extraClient  = "hub.client"
 )
 
 // verifyToken is the SDK's token verifier. It resolves a bearer token to a
@@ -229,16 +240,36 @@ func (h *Hub) verifyToken(ctx context.Context, token string, r *http.Request) (*
 	return &auth.TokenInfo{
 		Expiration: caller.Expires,
 		UserID:     caller.CredentialID,
-		Extra:      map[string]any{extraCaller: caller, extraAddress: clientAddress(r)},
+		Extra:      map[string]any{extraCaller: caller, extraAddress: h.clientAddress(r), extraClient: clientName(r)},
 	}, nil
 }
 
-func clientAddress(r *http.Request) string {
+// clientAddress returns where a request came from. Behind a tunnel every
+// peer is loopback, so the configured header is read then, and only then.
+func (h *Hub) clientAddress(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
+	if h.opts.ClientAddressHeader != "" {
+		if peer := net.ParseIP(host); peer != nil && peer.IsLoopback() {
+			if ip := net.ParseIP(strings.TrimSpace(r.Header.Get(h.opts.ClientAddressHeader))); ip != nil {
+				return ip.String()
+			}
+		}
+	}
 	return host
+}
+
+// clientName is what the client calls itself. It is recorded as claimed.
+func clientName(r *http.Request) string {
+	name := strings.Map(func(c rune) rune {
+		if c < 0x20 || c > 0x7e {
+			return -1
+		}
+		return c
+	}, r.UserAgent())
+	return name[:min(len(name), 100)]
 }
 
 type statusWriter struct {
@@ -271,7 +302,7 @@ func (h *Hub) observeRefusals(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithoutCancel(r.Context())
-		address := clientAddress(r)
+		address := h.clientAddress(r)
 		if _, err := h.instance.Append(ctx, audit.Record{
 			Time:    start.UTC(),
 			Event:   "request_refused",

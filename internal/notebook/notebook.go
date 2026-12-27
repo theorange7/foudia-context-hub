@@ -792,19 +792,8 @@ func (s *Space) Restore(ctx context.Context, op Op, path, fingerprint string) (R
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.once(ctx, op, func() (Result, error) {
-		if KindOf(path) == Registry {
-			return Result{}, ErrRule
-		}
-		history, err := s.History(ctx, path)
-		if err != nil {
+		if err := s.CheckRestore(ctx, path, fingerprint); err != nil {
 			return Result{}, err
-		}
-		held := false
-		for _, c := range history {
-			held = held || c.Fingerprint == fingerprint
-		}
-		if !held {
-			return Result{}, ErrNotFound
 		}
 		copied, err := s.locked.Read(ctx, copyKey(fingerprint))
 		if errors.Is(err, storage.ErrNotFound) {
@@ -821,6 +810,43 @@ func (s *Space) Restore(ctx context.Context, op Op, path, fingerprint string) (R
 		}
 		fp, err := s.put(ctx, op, path, string(copied.Data), base, nil)
 		return Result{Path: path, Fingerprint: fp}, err
+	})
+}
+
+// CheckRestore reports whether Restore would accept a request.
+func (s *Space) CheckRestore(ctx context.Context, path, fingerprint string) error {
+	if KindOf(path) == Registry {
+		return ErrRule
+	}
+	history, err := s.History(ctx, path)
+	if err != nil {
+		return err
+	}
+	for _, c := range history {
+		if fingerprint != "" && c.Fingerprint == fingerprint {
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+// Purge deletes a file from trash for good. The audit chain keeps the
+// record of it, and its content copies stay under the store's lock.
+func (s *Space) Purge(ctx context.Context, op Op, path string) (Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.once(ctx, op, func() (Result, error) {
+		if KindOf(path) != Trash {
+			return Result{}, fmt.Errorf("%w: only a file under trash/ can be purged", ErrInvalid)
+		}
+		cur, err := s.Read(ctx, path)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := s.remove(ctx, op, path, cur.Fingerprint); err != nil {
+			return Result{}, err
+		}
+		return Result{Path: path}, nil
 	})
 }
 
