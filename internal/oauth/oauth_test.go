@@ -748,11 +748,6 @@ func TestSignInRateLimit(t *testing.T) {
 	if a := f.emptyRequest(); a != http.StatusBadRequest {
 		t.Errorf("a minute later: %d", a)
 	}
-	l := limiter{max: 1, now: f.clock}
-	l.allow("2001:db8:1:2::1")
-	if ok, _ := l.allow("2001:db8:1:2:ffff::9"); ok {
-		t.Error("two addresses in one /64 were counted apart")
-	}
 }
 
 // emptyRequest sends an empty token request and returns the status.

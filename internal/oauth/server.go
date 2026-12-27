@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/limit"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
@@ -91,8 +92,10 @@ type Options struct {
 	Record func(context.Context, Event) error
 	// Address returns where a request came from.
 	Address func(*http.Request) string
-	Logger  *slog.Logger
-	Now     func() time.Time
+	// Failed hears of a failure of the store. It may be nil.
+	Failed func(context.Context, error)
+	Logger *slog.Logger
+	Now    func() time.Time
 	// HTTP reads client documents. The default reaches public addresses
 	// only.
 	HTTP *http.Client
@@ -132,7 +135,7 @@ type Server struct {
 	opts Options
 	// Refreshes have their own count. Behind a tunnel every caller can share
 	// one address, and a stranger at the sign-in page must not stop them.
-	limit, tokenLimit limiter
+	limit, tokenLimit *limit.Limiter
 
 	// change orders everything that rewrites a binding or a client.
 	change sync.Mutex
@@ -169,7 +172,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.PerMinute = 60
 	}
 	s := &Server{
-		opts: opts, limit: limiter{max: opts.PerMinute, now: opts.Now}, tokenLimit: limiter{max: opts.PerMinute, now: opts.Now},
+		opts: opts, limit: limit.New(opts.PerMinute, time.Minute, opts.Now), tokenLimit: limit.New(opts.PerMinute, time.Minute, opts.Now),
 		bindings: map[string]*binding{}, known: map[string]Client{},
 		flows: map[string]*flow{}, codes: map[string]*code{}, retries: map[string]retry{},
 	}
@@ -190,13 +193,13 @@ func (s *Server) Mount(mux *http.ServeMux) {
 		"POST " + TokenPath:    s.token,
 		"POST " + RegisterPath: s.register,
 	} {
-		limit := &s.limit
+		count := s.limit
 		if pattern == "POST "+TokenPath {
-			limit = &s.tokenLimit
+			count = s.tokenLimit
 		}
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			secure(w)
-			ok, first := limit.allow(s.opts.Address(r))
+			ok, first := count.Allow(limit.Address(s.opts.Address(r)))
 			if !ok {
 				if first {
 					s.opts.Logger.LogAttrs(r.Context(), slog.LevelWarn, "signin_rate_limited", slog.String("address", s.opts.Address(r)))
@@ -589,6 +592,9 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		// the hub's own must never look like one.
 		outcome = "error"
 		s.opts.Logger.LogAttrs(r.Context(), slog.LevelError, "signin_failure", slog.String("error", err.Error()))
+		if s.opts.Failed != nil {
+			s.opts.Failed(context.WithoutCancel(r.Context()), err)
+		}
 		w.Header().Set("Retry-After", "5")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "temporarily_unavailable", "error_description": "try again"})
 	default:
