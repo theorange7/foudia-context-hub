@@ -1,0 +1,46 @@
+package s3_test
+
+import (
+	"os"
+	"testing"
+
+	"github.com/theorange7/foudia-context-hub/internal/storage/conformance"
+	"github.com/theorange7/foudia-context-hub/internal/storage/s3"
+)
+
+// run executes the conformance suite against the bucket that the
+// environment variables with the given prefix describe. It skips when they
+// are not set, so the default test run needs no network.
+func run(t *testing.T, prefix, adapter string) {
+	bucket := os.Getenv(prefix + "BUCKET")
+	if bucket == "" {
+		t.Skipf("%sBUCKET is not set", prefix)
+	}
+	region := os.Getenv(prefix + "REGION")
+	if region == "" {
+		region = "auto"
+	}
+	store, err := s3.New(s3.Options{
+		Adapter:              adapter,
+		Bucket:               bucket,
+		Region:               region,
+		Endpoint:             os.Getenv(prefix + "ENDPOINT"),
+		PathStyle:            os.Getenv(prefix+"PATH_STYLE") == "1",
+		ChecksumWhenRequired: os.Getenv(prefix+"CHECKSUM_WHEN_REQUIRED") == "1",
+		AccessKeyID:          os.Getenv(prefix + "ACCESS_KEY_ID"),
+		SecretAccessKey:      os.Getenv(prefix + "SECRET_ACCESS_KEY"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conformance.Run(t, store)
+}
+
+// An S3-compatible emulator. A pass here does not make the adapter verified.
+func TestConformanceEmulator(t *testing.T) { run(t, "HUB_TEST_S3EMU_", "s3") }
+
+// Live Amazon S3.
+func TestConformanceLiveS3(t *testing.T) { run(t, "HUB_TEST_S3_", "s3") }
+
+// Live Cloudflare R2.
+func TestConformanceLiveR2(t *testing.T) { run(t, "HUB_TEST_R2_", "r2") }
