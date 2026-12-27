@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -32,6 +33,9 @@ import (
 
 // AgentPath is the endpoint path for readers and writers.
 const AgentPath = "/mcp"
+
+// HealthPath answers 200 once the hub takes requests.
+const HealthPath = "/healthz"
 
 // CuratorPath is the curator's own endpoint path.
 const CuratorPath = "/curator/mcp"
@@ -76,6 +80,9 @@ type Options struct {
 	// ClientAddressHeader names the header in which a local proxy or tunnel
 	// puts the caller's address. It is read only when the peer is loopback.
 	ClientAddressHeader string
+	// BehindProxy says that nothing but a trusted proxy can connect, so the
+	// header is read from any peer.
+	BehindProxy bool
 }
 
 // SignIn configures browser sign-in. It needs a public URL.
@@ -262,7 +269,18 @@ func (h *Hub) Handler() http.Handler {
 	if h.signIn != nil {
 		h.signIn.Mount(mux)
 	}
-	return h.observe(h.hostCheck(mux))
+	seen := h.observe(h.hostCheck(mux))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A host asks this to learn whether the hub is ready. It says
+		// nothing else and leaves no line in the log.
+		if r.URL.Path == HealthPath {
+			// Not a bare 204: after one, Cloudflare's local runtime loses the
+			// reply to the next request.
+			_, _ = io.WriteString(w, "ok\n")
+			return
+		}
+		seen.ServeHTTP(w, r)
+	})
 }
 
 func (h *Hub) mount(mux *http.ServeMux, path string, srv *mcp.Server) {
@@ -378,7 +396,7 @@ func (h *Hub) clientAddress(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	if h.opts.ClientAddressHeader != "" {
-		if peer := net.ParseIP(host); peer != nil && peer.IsLoopback() {
+		if peer := net.ParseIP(host); h.opts.BehindProxy || peer != nil && peer.IsLoopback() {
 			if ip := net.ParseIP(strings.TrimSpace(r.Header.Get(h.opts.ClientAddressHeader))); ip != nil {
 				return ip.String()
 			}

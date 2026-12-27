@@ -11,24 +11,30 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/admin"
+	"github.com/theorange7/foudia-context-hub/internal/config"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/plan"
 )
 
 // ask sends one admin command to the running hub.
 func (r *run) ask(ctx context.Context, command string, req admin.Request, result any) (*plan.Plan, error) {
-	c, err := r.loadConfig()
-	if err != nil {
-		return nil, err
-	}
-	path, err := c.SocketPath(r.dir)
-	if err != nil {
-		return nil, coded{ExitRefused, err}
+	path := config.ContainerSocket
+	// In a container there is no config directory, and the socket has one
+	// fixed place.
+	if exists(filepath.Join(r.dir, config.HubFile)) || !exists(path) {
+		c, err := r.loadConfig()
+		if err != nil {
+			return nil, err
+		}
+		if path, err = c.SocketPath(r.dir); err != nil {
+			return nil, coded{ExitRefused, err}
+		}
 	}
 	body, err := json.Marshal(req)
 	if err != nil {

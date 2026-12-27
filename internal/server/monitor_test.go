@@ -312,3 +312,32 @@ func TestTouchedChainRaisesChainBreak(t *testing.T) {
 		t.Errorf("alerts = %q", m.kinds())
 	}
 }
+
+func TestAddressBehindAHostsProxy(t *testing.T) {
+	for _, behind := range []bool{false, true} {
+		log := &syncBuffer{}
+		store := memory.New("instance")
+		rec := &alert.Recorder{}
+		h, err := server.New(t.Context(), server.Options{
+			Version: "test", Identity: identity.NewRegistry(store, nil), Instance: store, Spaces: map[string]storage.Store{"home": memory.New("home")},
+			Alerts: rec, Logger: slog.New(slog.NewJSONHandler(log, nil)), ClientAddressHeader: "Hub-Client-Address", BehindProxy: behind,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader("{}"))
+		r.RemoteAddr = "10.0.0.1:999"
+		r.Header.Set("Hub-Client-Address", "203.0.113.9")
+		h.Handler().ServeHTTP(httptest.NewRecorder(), r)
+		want := map[bool]string{false: "10.0.0.1", true: "203.0.113.9"}[behind]
+		if a := rec.Alerts(); len(a) != 1 || a[0].Detail["address"] != want {
+			t.Errorf("behind=%v: %+v", behind, a)
+		}
+		log.lines(t)
+		w := httptest.NewRecorder()
+		h.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://localhost/healthz", nil))
+		if w.Code != http.StatusOK || w.Body.String() != "ok\n" || len(log.lines(t)) != 0 {
+			t.Errorf("healthz: %d", w.Code)
+		}
+	}
+}

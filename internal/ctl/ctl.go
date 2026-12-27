@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/theorange7/foudia-context-hub/internal/config"
 	"github.com/theorange7/foudia-context-hub/internal/plan"
 )
 
@@ -74,6 +75,7 @@ var commands = map[string]cmd{
 	"storage-key": {"load one storage key from standard input", (*run).storageKey},
 	"sign-in":     {"let clients sign in through a browser, with GitHub proving it is you", (*run).signIn},
 	"alerts":      {"send alerts to a Telegram chat", (*run).alerts},
+	"cloudflare":  {"write the secrets file that deploys this instance to Cloudflare", (*run).cloudflare},
 	"check-store": {"check the live store against the storage contract", (*run).checkStore},
 	"verify-log":  {"walk the audit chains and report the first break", (*run).verifyLog},
 	"install":     {"install a hub binary and its launchd or systemd unit", (*run).install},
@@ -146,6 +148,10 @@ func Main(ctx context.Context, args []string, env Env) int {
 		if home := env.Getenv("HOME"); home != "" {
 			def = filepath.Join(home, ".config", "context-hub")
 		}
+	}
+	if def == "" && exists(config.ContainerSocket) {
+		// A host's shell into the container may set no HOME.
+		def = filepath.Dir(config.ContainerSocket)
 	}
 	r.fs.StringVar(&r.dir, "config", def, "the instance's config directory")
 	r.fs.BoolVar(&r.dryRun, "dry-run", false, "print the plan and change nothing")

@@ -321,7 +321,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 	if _, err := os.Stat(m.dir); !os.IsNotExist(err) {
 		t.Fatalf("init --dry-run made the config directory: %v", err)
 	}
-	m.ctl(ctl.ExitOK, m.init()...)
+	m.ctl(ctl.ExitOK, append(m.init(), "--public-url", "https://hub.example.com")...)
 	contains(t, m.ctl(ctl.ExitOK, "provision", "--dry-run"), "create the R2 bucket")
 	contains(t, m.ctl(ctl.ExitOK, "provision", "--terraform"), `resource "cloudflare_r2_bucket_lock" "space_home"`)
 	if calls := m.cloud.Changes(); len(calls) != 0 {
@@ -361,6 +361,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 		"storage-key": {"--ref", "instance"},
 		"sign-in":     {"--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242"},
 		"alerts":      {"--chat-id", "42"},
+		"cloudflare":  {},
 		"check-store": {},
 		"verify-log":  {},
 		"install":     {"--binary", m.hub, "--root", root, "--unit-dir", units, "--start"},

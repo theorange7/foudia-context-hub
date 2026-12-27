@@ -82,6 +82,25 @@ func Acquire(ctx context.Context, store storage.Store, ttl time.Duration, now fu
 	return l, nil
 }
 
+// AcquireWithin is Acquire for a host that runs one hub at a time. There a
+// live lease is most likely the last hub's, killed before it could give the
+// lease up, so it waits for that one to run out. A hub that is really
+// running renews its lease, and this returns ErrHeld when wait is over.
+func AcquireWithin(ctx context.Context, store storage.Store, ttl, wait, every time.Duration) (*Lease, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		l, err := Acquire(ctx, store, ttl, nil)
+		if !errors.Is(err, ErrHeld) || time.Now().After(deadline) {
+			return l, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(every):
+		}
+	}
+}
+
 // Renew extends the lease. It returns ErrLost when the lease object is no
 // longer this holder's.
 func (l *Lease) Renew(ctx context.Context) error {

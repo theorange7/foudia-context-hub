@@ -50,6 +50,7 @@ func main() {
 func run() error {
 	configDir := flag.String("config", "", "the instance's config directory, written by hubctl init")
 	dev := flag.Bool("dev", false, "run in memory with one enrolled writer")
+	container := flag.Bool("container", false, "read the config from "+config.HubEnv+" and "+config.SecretsEnv+", and serve a hosting platform's proxy")
 	listen := flag.String("listen", "127.0.0.1:8787", "with -dev: address to serve plain HTTP on")
 	publicURL := flag.String("public-url", "", "with -dev: the public HTTPS address a tunnel or proxy gives the hub")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -63,15 +64,25 @@ func run() error {
 	defer stop()
 
 	switch {
-	case *dev && *configDir != "":
-		return errors.New("use -dev or -config, not both")
+	case *dev && *configDir != "", *container && (*dev || *configDir != ""):
+		return errors.New("use one of -config, -container and -dev")
 	case *dev:
 		c := config.Defaults("dev")
 		c.Listen, c.PublicURL = *listen, *publicURL
 		return serve(ctx, stop, c, &stores.Set{
 			Instance: memory.New("instance"),
 			Spaces:   map[string]storage.Store{"dev": memory.New("dev")},
-		}, &config.Secrets{}, "")
+		}, &config.Secrets{}, mode{dev: true})
+	case *container:
+		c, secrets, err := config.FromContainer(os.Getenv)
+		if err != nil {
+			return err
+		}
+		set, err := stores.Open(ctx, c, secrets)
+		if err != nil {
+			return err
+		}
+		return serve(ctx, stop, c, set, secrets, mode{container: true})
 	case *configDir != "":
 		c, secrets, err := config.Load(*configDir)
 		if err != nil {
@@ -81,13 +92,20 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		return serve(ctx, stop, c, set, secrets, *configDir)
+		return serve(ctx, stop, c, set, secrets, mode{dir: *configDir})
 	}
 	return errors.New("name the instance's config directory with -config, or use -dev")
 }
 
-// serve runs the hub until ctx ends. An empty configDir is development mode.
-func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *stores.Set, secrets *config.Secrets, configDir string) (err error) {
+// mode is how the hub was started.
+type mode struct {
+	dir       string // the config directory
+	container bool
+	dev       bool
+}
+
+// serve runs the hub until ctx ends.
+func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *stores.Set, secrets *config.Secrets, m mode) (err error) {
 	if c.Auth.SignIn() && secrets.GitHubClientSecret == "" {
 		return errors.New("sign-in is on and secrets.json holds no GitHub client secret. Run hubctl sign-in")
 	}
@@ -97,8 +115,8 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		return err
 	}
 	state := ""
-	if configDir != "" {
-		state = filepath.Join(configDir, config.AlertState)
+	if m.dir != "" {
+		state = filepath.Join(m.dir, config.AlertState)
 	}
 	alerts := alert.NewQueue(alert.QueueOptions{Instance: c.Instance, Sender: sender, Logger: logger, StatePath: state})
 	// The queue outlives ctx, so that an alert about a failed start or about
@@ -118,7 +136,11 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 
 	// One hub writes to an instance. A second hub that finds a live lease
 	// exits with an error, before it reads any state.
-	held, err := lease.Acquire(ctx, set.Instance, time.Duration(c.Lease.TTL), nil)
+	ttl, wait := time.Duration(c.Lease.TTL), time.Duration(0)
+	if m.container {
+		wait = ttl + 10*time.Second
+	}
+	held, err := lease.AcquireWithin(ctx, set.Instance, ttl, wait, 2*time.Second)
 	if err != nil {
 		return err
 	}
@@ -155,6 +177,7 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		Logger:              logger,
 		IdleTimeout:         time.Duration(c.Sessions.IdleTimeout),
 		ClientAddressHeader: c.ClientAddressHeader,
+		BehindProxy:         m.container,
 		SignIn:              signIn(c, secrets, registry),
 	})
 	if err != nil {
@@ -163,7 +186,7 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 
 	starting = false
 
-	if configDir == "" {
+	if m.dev {
 		_, token, err := registry.Enrol(ctx, identity.EnrolRequest{
 			Alias:  "dev-writer",
 			Tier:   identity.Writer,
@@ -174,7 +197,7 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		}
 		fmt.Fprintf(os.Stderr, "development mode: nothing is kept after exit\nspace: dev\nbearer token, shown once: %s\n", token)
 	} else {
-		path, err := c.SocketPath(configDir)
+		path, err := c.SocketPath(m.dir)
 		if err != nil {
 			return err
 		}
