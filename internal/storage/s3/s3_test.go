@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/theorange7/foudia-context-hub/internal/fakecloud"
 	"github.com/theorange7/foudia-context-hub/internal/storage/conformance"
 	"github.com/theorange7/foudia-context-hub/internal/storage/s3"
 )
@@ -44,3 +45,15 @@ func TestConformanceLiveS3(t *testing.T) { run(t, "HUB_TEST_S3_", "s3") }
 
 // Live Cloudflare R2.
 func TestConformanceLiveR2(t *testing.T) { run(t, "HUB_TEST_R2_", "r2") }
+
+// The in-process fake keeps the S3 adapter under test in every run. A pass
+// here does not make the adapter verified.
+func TestConformanceFake(t *testing.T) {
+	cloud := fakecloud.New(t)
+	id, secret := cloud.AddBucket("demo", "audit/")
+	store, err := s3.New(s3.Options{Adapter: "r2", Bucket: "demo", Region: "auto", Endpoint: cloud.URL, PathStyle: true, AccessKeyID: id, SecretAccessKey: secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conformance.Run(t, store)
+}
