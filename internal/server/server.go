@@ -23,6 +23,7 @@ import (
 	"github.com/theorange7/foudia-context-hub/internal/audit"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
+	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/session"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
@@ -65,9 +66,25 @@ type Options struct {
 	Now         func() time.Time
 	IdleTimeout time.Duration
 
+	// SignIn turns on browser sign-in. Nil leaves bearer tokens only.
+	SignIn *SignIn
+
 	// ClientAddressHeader names the header in which a local proxy or tunnel
 	// puts the caller's address. It is read only when the peer is loopback.
 	ClientAddressHeader string
+}
+
+// SignIn configures browser sign-in. It needs a public URL.
+type SignIn struct {
+	Owner             oauth.Prover
+	Credentials       oauth.Credentials
+	Clients           []oauth.Client
+	AllowRegistration bool
+	AccessTTL         time.Duration
+	RefreshTTL        time.Duration
+	CuratorTTL        time.Duration
+	// HTTP reads client documents. Empty reaches public addresses only.
+	HTTP *http.Client
 }
 
 // Hub serves one instance.
@@ -80,6 +97,7 @@ type Hub struct {
 	agent      *mcp.Server
 	curator    *mcp.Server
 	paused     atomic.Bool
+	signIn     *oauth.Server
 }
 
 // New builds a hub and opens its audit chains.
@@ -130,6 +148,19 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 		return nil, err
 	}
 
+	if in := opts.SignIn; in != nil {
+		h.signIn, err = oauth.New(ctx, oauth.Options{
+			Issuer: h.advertised(""), AgentPath: AgentPath, CuratorPath: CuratorPath,
+			Credentials: in.Credentials, Store: opts.Instance, Owner: in.Owner,
+			Clients: in.Clients, AllowRegistration: in.AllowRegistration,
+			AccessTTL: in.AccessTTL, RefreshTTL: in.RefreshTTL, CuratorTTL: in.CuratorTTL,
+			Record: h.recordSignIn, Address: h.clientAddress, Logger: opts.Logger, Now: opts.Now, HTTP: in.HTTP,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	impl := &mcp.Implementation{Name: "context-hub", Version: opts.Version}
 	h.agent = mcp.NewServer(impl, &mcp.ServerOptions{Instructions: Instructions})
 	h.curator = mcp.NewServer(impl, &mcp.ServerOptions{Instructions: Instructions})
@@ -151,6 +182,9 @@ func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	h.mount(mux, AgentPath, h.agent)
 	h.mount(mux, CuratorPath, h.curator)
+	if h.signIn != nil {
+		h.signIn.Mount(mux)
+	}
 	return h.hostCheck(mux)
 }
 
@@ -171,10 +205,14 @@ func (h *Hub) mount(mux *http.ServeMux, path string, srv *mcp.Server) {
 		AllowMissingExpiration: true,
 	})
 	mux.Handle(path, h.observeRefusals(bearer(streamable)))
-	mux.Handle(metadataPath, auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
+	resource := &oauthex.ProtectedResourceMetadata{
 		Resource:               h.advertised(path),
 		BearerMethodsSupported: []string{"header"},
-	}))
+	}
+	if h.signIn != nil {
+		resource.AuthorizationServers = []string{h.advertised("")}
+	}
+	mux.Handle(metadataPath, auth.ProtectedResourceMetadataHandler(resource))
 }
 
 // hostCheck refuses a request whose Host is neither loopback nor the public
@@ -217,7 +255,18 @@ const (
 // verifyToken is the SDK's token verifier. It resolves a bearer token to a
 // caller and notes why a token was refused.
 func (h *Hub) verifyToken(ctx context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
-	caller, err := h.opts.Identity.Authenticate(ctx, token)
+	var caller identity.Caller
+	var err error
+	if h.signIn != nil && oauth.IsToken(token) {
+		caller, err = h.signIn.Authenticate(token, r.URL.Path)
+		if err == nil && caller.Expires.IsZero() {
+			// The bearer check lets a token without an expiry through, for
+			// headless credentials. A sign-in must never be one.
+			err = identity.ErrExpired
+		}
+	} else {
+		caller, err = h.opts.Identity.Authenticate(ctx, token)
+	}
 	if err != nil {
 		if reason, ok := ctx.Value(refusalKey).(*string); ok {
 			*reason = "unknown"
@@ -226,6 +275,8 @@ func (h *Hub) verifyToken(ctx context.Context, token string, r *http.Request) (*
 				*reason = "revoked"
 			case errors.Is(err, identity.ErrExpired):
 				*reason = "expired"
+			case errors.Is(err, oauth.ErrWrongEndpoint):
+				*reason = "wrong_endpoint"
 			}
 		}
 		return nil, fmt.Errorf("%w: %v", auth.ErrInvalidToken, err)
@@ -311,11 +362,15 @@ func (h *Hub) observeRefusals(next http.Handler) http.Handler {
 		}); err != nil {
 			h.storageFailed(ctx, "instance", err)
 		}
-		h.opts.Alerts.Notify(ctx, alert.Alert{
-			Kind:   alert.BadCredential,
-			Time:   start.UTC(),
-			Detail: map[string]string{"reason": reason, "address": address, "endpoint": r.URL.Path},
-		})
+		// A client learns from a 401 that it is time to refresh, so a token
+		// that ran out is on record and is no cause for alarm.
+		if reason != "expired" {
+			h.opts.Alerts.Notify(ctx, alert.Alert{
+				Kind:   alert.BadCredential,
+				Time:   start.UTC(),
+				Detail: map[string]string{"reason": reason, "address": address, "endpoint": r.URL.Path},
+			})
+		}
 		h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "request",
 			slog.String("request_id", newRequestID()),
 			slog.String("endpoint", r.URL.Path),
@@ -324,6 +379,38 @@ func (h *Hub) observeRefusals(next http.Handler) http.Handler {
 			slog.Int64("latency_ms", h.opts.Now().Sub(start).Milliseconds()),
 		)
 	})
+}
+
+// recordSignIn puts a sign-in event on the instance chain and tells the
+// owner about the ones that matter.
+func (h *Hub) recordSignIn(ctx context.Context, e oauth.Event) error {
+	now := h.opts.Now().UTC()
+	outcome := "ok"
+	var kind alert.Kind
+	switch {
+	case e.Kind == "signin_rejected":
+		outcome, kind = "refused", alert.SigninRejected
+	case e.Kind == "client_registered":
+		kind = alert.ClientRegistered
+	case e.Kind == "refresh_reused":
+		outcome, kind = "ended", alert.BadCredential
+	case e.Kind == "signin" && e.Curator:
+		kind = alert.CuratorSignin
+	}
+	detail := strings.TrimPrefix(e.Client+": "+e.Detail, ": ")
+	_, err := h.instance.Append(ctx, audit.Record{
+		Time: now, Credential: e.Credential, Alias: e.Alias, Event: e.Kind, Detail: detail, Outcome: outcome,
+	})
+	if err != nil {
+		h.storageFailed(ctx, "instance", err)
+	}
+	h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, e.Kind, slog.String("alias", e.Alias), slog.String("client", e.Client), slog.String("outcome", outcome))
+	if kind != "" {
+		h.opts.Alerts.Notify(ctx, alert.Alert{Kind: kind, Time: now, Detail: map[string]string{
+			"reason": e.Kind, "alias": e.Alias, "client": e.Client, "detail": e.Detail, "address": e.Address,
+		}})
+	}
+	return err
 }
 
 func (h *Hub) storageFailed(ctx context.Context, container string, err error) {

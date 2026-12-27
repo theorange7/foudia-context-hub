@@ -366,7 +366,7 @@ func TestCuratorSignIn(t *testing.T) {
 	f := newFixture(t)
 	resource := f.hub.URL + "/curator/mcp"
 	_, page := f.start(map[string]string{"resource": resource})
-	if strings.Contains(page, "scribe") || !strings.Contains(page, "keeper") || !strings.Contains(page, "full access to every space") {
+	if strings.Contains(page, "scribe") || !strings.Contains(page, "keeper") || !strings.Contains(page, "full access to every space for 1 hour.") {
 		t.Fatalf("the curator's picker: %s", page)
 	}
 	// The agents' picker does not take the curator's credential.

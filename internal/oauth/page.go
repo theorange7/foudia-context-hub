@@ -1,9 +1,11 @@
 package oauth
 
 import (
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 )
@@ -65,6 +67,17 @@ func (s *Server) page(w http.ResponseWriter, status int, name, formTo string, da
 	_ = pages.ExecuteTemplate(w, name, data)
 }
 
+func spoken(d time.Duration) string {
+	n, unit := int(d/time.Minute), "minute"
+	if d >= time.Hour && d%time.Hour == 0 {
+		n, unit = int(d/time.Hour), "hour"
+	}
+	if n != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d %s", n, unit)
+}
+
 func (s *Server) refusePage(w http.ResponseWriter, status int, message string) {
 	s.page(w, status, "refused", "", map[string]any{"Title": "The sign-in stopped", "Message": message})
 }
@@ -93,7 +106,7 @@ func (s *Server) choicePage(w http.ResponseWriter, f *flow) {
 	}
 	s.page(w, http.StatusOK, "choose", formTo, map[string]any{
 		"Title": "Let this client use the hub?", "Client": f.client, "Source": source, "Host": u.Host,
-		"Loopback": u.Scheme == "http", "Curator": curator, "Lasts": s.opts.CuratorTTL.String(),
+		"Loopback": u.Scheme == "http", "Curator": curator, "Lasts": spoken(s.opts.CuratorTTL),
 		"Choices": choices, "Flow": f.id, "Form": f.form, "Action": ChoosePath,
 	})
 }
