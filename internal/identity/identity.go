@@ -49,18 +49,22 @@ type Grant struct {
 // Vendor, Model, Client and Device are registry fields. They are reachable
 // only through the admin path and never appear in an MCP response.
 type Credential struct {
-	ID        string    `json:"id"`
-	Alias     string    `json:"alias"`
-	Tier      Tier      `json:"tier"`
-	Grants    []Grant   `json:"grants"`
-	Device    string    `json:"device,omitempty"`
-	Vendor    string    `json:"vendor,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	Client    string    `json:"client,omitempty"`
+	ID     string  `json:"id"`
+	Alias  string  `json:"alias"`
+	Tier   Tier    `json:"tier"`
+	Grants []Grant `json:"grants"`
+	Device string  `json:"device,omitempty"`
+	Vendor string  `json:"vendor,omitempty"`
+	Model  string  `json:"model,omitempty"`
+	Client string  `json:"client,omitempty"`
+	// SignIn means a client binds to the credential through a browser
+	// sign-in. Such a credential has no bearer token of its own.
+	SignIn    bool      `json:"sign_in,omitempty"`
 	TokenHash string    `json:"token_hash,omitempty"`
 	Issued    time.Time `json:"issued"`
 	// Expires is when the credential stops working. Zero means it does not
-	// expire. A curator credential always has an expiry.
+	// expire. A curator's bearer token always has an expiry. A curator that
+	// signs in does not expire, and each of its sign-ins does.
 	Expires time.Time `json:"expires,omitzero"`
 	Revoked bool      `json:"revoked"`
 }
@@ -71,7 +75,7 @@ type Caller struct {
 	CredentialID string
 	Alias        string
 	Tier         Tier
-	// Expires is when the credential stops working, or zero.
+	// Expires is when the credential or its sign-in stops working, or zero.
 	Expires time.Time
 }
 
@@ -100,6 +104,8 @@ type EnrolRequest struct {
 	Vendor string
 	Model  string
 	Client string
+	// SignIn issues no bearer token. A client binds by signing in.
+	SignIn bool
 }
 
 var (
@@ -120,7 +126,7 @@ var (
 // Service is the identity and access service.
 type Service interface {
 	// Enrol creates a credential and returns its bearer token. The token is
-	// shown once and stored hashed.
+	// shown once and stored hashed. A sign-in credential has none.
 	Enrol(ctx context.Context, req EnrolRequest) (Credential, string, error)
 	// Authenticate resolves a bearer token to a caller.
 	Authenticate(ctx context.Context, token string) (Caller, error)

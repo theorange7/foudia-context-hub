@@ -220,6 +220,10 @@ func (r *Registry) Enrol(ctx context.Context, req EnrolRequest) (Credential, str
 		return Credential{}, "", err
 	}
 	token := "hub_" + id + "_" + secret
+	hash := hashToken(token)
+	if req.SignIn {
+		token, hash = "", ""
+	}
 	cred := Credential{
 		ID:        id,
 		Alias:     req.Alias,
@@ -229,10 +233,11 @@ func (r *Registry) Enrol(ctx context.Context, req EnrolRequest) (Credential, str
 		Vendor:    req.Vendor,
 		Model:     req.Model,
 		Client:    req.Client,
-		TokenHash: hashToken(token),
+		SignIn:    req.SignIn,
+		TokenHash: hash,
 		Issued:    r.now().UTC(),
 	}
-	if req.Tier == Curator {
+	if req.Tier == Curator && !req.SignIn {
 		ttl := r.CuratorTTL
 		if ttl <= 0 {
 			ttl = time.Hour
@@ -272,7 +277,7 @@ func (r *Registry) Authenticate(_ context.Context, token string) (Caller, error)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	c, ok := r.credentials[parts[1]]
-	if !ok {
+	if !ok || c.TokenHash == "" {
 		return Caller{}, ErrUnauthenticated
 	}
 	if subtle.ConstantTimeCompare([]byte(hashToken(token)), []byte(c.TokenHash)) != 1 {
@@ -285,6 +290,32 @@ func (r *Registry) Authenticate(_ context.Context, token string) (Caller, error)
 		return Caller{}, ErrExpired
 	}
 	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier, Expires: c.Expires}, nil
+}
+
+// SignInCaller resolves a credential that a client signed in to.
+func (r *Registry) SignInCaller(credentialID string) (Caller, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	c, ok := r.credentials[credentialID]
+	switch {
+	case !ok || !c.SignIn:
+		return Caller{}, ErrUnauthenticated
+	case c.Revoked:
+		return Caller{}, ErrRevoked
+	}
+	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier}, nil
+}
+
+// SignInChoices lists the live credentials a client can bind to. The curator
+// has its own endpoint, so it is never offered beside the others.
+func (r *Registry) SignInChoices(curator bool) []Caller {
+	var out []Caller
+	for _, c := range r.Credentials() {
+		if c.SignIn && !c.Revoked && (c.Tier == Curator) == curator {
+			out = append(out, Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier})
+		}
+	}
+	return out
 }
 
 // Authorise checks the caller's tier and grants as they stand now, so a

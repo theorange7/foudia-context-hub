@@ -142,3 +142,49 @@ func TestCuratorSignInExpiresAfterOneHour(t *testing.T) {
 		t.Errorf("a call on an expired sign-in: err = %v, want ErrExpired", err)
 	}
 }
+
+func TestSignInCredential(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	store := memory.New("instance")
+	r := NewRegistry(store, func() time.Time { return now })
+	keeper, token, err := r.Enrol(ctx, EnrolRequest{Alias: "keeper", Tier: Curator, SignIn: true})
+	if err != nil || token != "" || !keeper.Expires.IsZero() {
+		t.Fatalf("enrol = %+v, token %q, %v: want no token and no expiry", keeper, token, err)
+	}
+	scribe, _, _ := r.Enrol(ctx, EnrolRequest{Alias: "scribe", Tier: Writer, SignIn: true})
+	headless, _, _ := r.Enrol(ctx, EnrolRequest{Alias: "headless", Tier: Writer})
+
+	// No bearer token reaches it, whatever the secret.
+	for _, tok := range []string{"hub_" + keeper.ID + "_", "hub_" + keeper.ID + "_x"} {
+		if _, err := r.Authenticate(ctx, tok); !errors.Is(err, ErrUnauthenticated) {
+			t.Errorf("Authenticate(%q) = %v", tok, err)
+		}
+	}
+	if _, err := r.SignInCaller(headless.ID); !errors.Is(err, ErrUnauthenticated) {
+		t.Errorf("a bearer credential took a sign-in: %v", err)
+	}
+	now = now.Add(48 * time.Hour)
+	reloaded := NewRegistry(store, func() time.Time { return now })
+	if err := reloaded.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.SignInChoices(true); len(got) != 1 || got[0].Alias != "keeper" {
+		t.Errorf("curator choices = %+v", got)
+	}
+	if got := reloaded.SignInChoices(false); len(got) != 1 || got[0].Alias != "scribe" {
+		t.Errorf("agent choices = %+v", got)
+	}
+	if err := reloaded.Authorise(ctx, Caller{CredentialID: keeper.ID}, "home", "a.md", Write); err != nil {
+		t.Errorf("the curator, two days on: %v", err)
+	}
+	if err := reloaded.Revoke(ctx, scribe.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.SignInCaller(scribe.ID); !errors.Is(err, ErrRevoked) {
+		t.Errorf("after revoke: %v", err)
+	}
+	if got := reloaded.SignInChoices(false); len(got) != 0 {
+		t.Errorf("a revoked credential is offered: %+v", got)
+	}
+}
