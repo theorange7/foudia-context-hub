@@ -44,11 +44,12 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.identity = identity.NewRegistry(f.instance, nil)
 	hub, err := server.New(ctx, server.Options{
-		Version:  "test",
-		Identity: f.identity,
-		Instance: f.instance,
-		Spaces:   map[string]storage.Store{"home": f.home},
-		Alerts:   f.alerts,
+		Version:   "test",
+		Identity:  f.identity,
+		Instance:  f.instance,
+		Spaces:    map[string]storage.Store{"home": f.home, "work": memory.New("work")},
+		Alerts:    f.alerts,
+		FlagWords: []string{"Acme Labs", "model-x9"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -81,11 +82,16 @@ func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func (f *fixture) connect(t *testing.T, token string) *mcp.ClientSession {
 	t.Helper()
+	return f.connectAt(t, token, server.AgentPath)
+}
+
+func (f *fixture) connectAt(t *testing.T, token, path string) *mcp.ClientSession {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	client := mcp.NewClient(&mcp.Implementation{Name: "e2e", Version: "test"}, nil)
 	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   f.url + server.AgentPath,
+		Endpoint:   f.url + path,
 		HTTPClient: &http.Client{Transport: bearerTransport{token}},
 	}, nil)
 	if err != nil {

@@ -21,12 +21,16 @@ import (
 	"github.com/theorange7/foudia-context-hub/internal/alert"
 	"github.com/theorange7/foudia-context-hub/internal/audit"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/notebook"
 	"github.com/theorange7/foudia-context-hub/internal/session"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 // AgentPath is the endpoint path for readers and writers.
 const AgentPath = "/mcp"
+
+// CuratorPath is the curator's own endpoint path.
+const CuratorPath = "/curator/mcp"
 
 // Instructions is what the hub tells a client's model. The first line
 // stands alone, and the check_in tool description repeats the rule, because
@@ -47,6 +51,13 @@ type Options struct {
 	Instance storage.Store
 	// Spaces maps a space slug to its container.
 	Spaces map[string]storage.Store
+	// Locked maps a space slug to the locked container that holds its
+	// content copies and audit chain. A space with no entry keeps them in
+	// its own container, which suits a store with a prefix lock.
+	Locked map[string]storage.Store
+	// FlagWords are vendor and model names. A write that contains one goes
+	// through and raises an alert.
+	FlagWords []string
 
 	Alerts      alert.Notifier
 	Logger      *slog.Logger
@@ -60,13 +71,9 @@ type Hub struct {
 	publicHost string
 	sessions   *session.Manager
 	instance   *audit.Chain
-	spaces     map[string]*space
-	mcp        *mcp.Server
-}
-
-type space struct {
-	store storage.Store
-	chain *audit.Chain
+	spaces     map[string]*notebook.Space
+	agent      *mcp.Server
+	curator    *mcp.Server
 }
 
 // New builds a hub and opens its audit chains.
@@ -83,7 +90,7 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 	if opts.IdleTimeout == 0 {
 		opts.IdleTimeout = 30 * time.Minute
 	}
-	h := &Hub{opts: opts, spaces: make(map[string]*space)}
+	h := &Hub{opts: opts, spaces: make(map[string]*notebook.Space)}
 	if opts.PublicURL != "" {
 		u, err := url.Parse(opts.PublicURL)
 		if err != nil || u.Host == "" {
@@ -91,7 +98,11 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 		}
 		h.publicHost = u.Host
 	}
-	h.sessions = session.NewManager(opts.IdleTimeout, opts.Now)
+	sessions, err := session.NewManager(ctx, opts.Instance, opts.IdleTimeout, opts.Now)
+	if err != nil {
+		return nil, err
+	}
+	h.sessions = sessions
 
 	chain, err := audit.Open(ctx, opts.Instance)
 	if err != nil {
@@ -99,22 +110,27 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 	}
 	h.instance = chain
 	for slug, store := range opts.Spaces {
-		if !slugPattern.MatchString(slug) {
+		if !notebook.SlugPattern.MatchString(slug) {
 			return nil, fmt.Errorf("server: space slug %q is not valid", slug)
 		}
-		chain, err := audit.Open(ctx, store)
+		sp, err := notebook.Open(ctx, slug, store, opts.Locked[slug], opts.Now)
 		if err != nil {
 			return nil, fmt.Errorf("server: space %s: %w", slug, err)
 		}
-		h.spaces[slug] = &space{store: store, chain: chain}
+		h.spaces[slug] = sp
 	}
 
-	h.mcp = mcp.NewServer(&mcp.Implementation{Name: "context-hub", Version: opts.Version}, &mcp.ServerOptions{
-		Instructions: Instructions,
-	})
-	h.addCheckIn()
+	impl := &mcp.Implementation{Name: "context-hub", Version: opts.Version}
+	h.agent = mcp.NewServer(impl, &mcp.ServerOptions{Instructions: Instructions})
+	h.curator = mcp.NewServer(impl, &mcp.ServerOptions{Instructions: Instructions})
+	h.addAgentTools(h.agent)
+	h.addAgentTools(h.curator)
+	h.addCuratorTools(h.curator)
 	return h, nil
 }
+
+// Run closes idle sessions until ctx ends.
+func (h *Hub) Run(ctx context.Context) { h.sessions.Run(ctx) }
 
 func (h *Hub) advertised(path string) string {
 	return strings.TrimSuffix(h.opts.PublicURL, "/") + path
@@ -122,7 +138,14 @@ func (h *Hub) advertised(path string) string {
 
 // Handler returns the hub's public HTTP handler.
 func (h *Hub) Handler() http.Handler {
-	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return h.mcp }, &mcp.StreamableHTTPOptions{
+	mux := http.NewServeMux()
+	h.mount(mux, AgentPath, h.agent)
+	h.mount(mux, CuratorPath, h.curator)
+	return h.hostCheck(mux)
+}
+
+func (h *Hub) mount(mux *http.ServeMux, path string, srv *mcp.Server) {
+	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		// Stateless mode serves MCP 2026-07-28 and the older handshake from
 		// one endpoint. The hub's own session handle travels as an argument.
 		Stateless: true,
@@ -130,22 +153,18 @@ func (h *Hub) Handler() http.Handler {
 		// header, which the SDK's check would refuse. hostCheck replaces it.
 		DisableLocalhostProtection: true,
 	})
-
-	metadataPath := "/.well-known/oauth-protected-resource" + AgentPath
+	metadataPath := "/.well-known/oauth-protected-resource" + path
 	bearer := auth.RequireBearerToken(h.verifyToken, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: h.advertised(metadataPath),
 		// A headless credential's token has no expiry. Revocation is the
 		// control, and it applies on the next request.
 		AllowMissingExpiration: true,
 	})
-
-	mux := http.NewServeMux()
-	mux.Handle(AgentPath, h.observeRefusals(bearer(streamable)))
+	mux.Handle(path, h.observeRefusals(bearer(streamable)))
 	mux.Handle(metadataPath, auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
-		Resource:               h.advertised(AgentPath),
+		Resource:               h.advertised(path),
 		BearerMethodsSupported: []string{"header"},
 	}))
-	return h.hostCheck(mux)
 }
 
 // hostCheck refuses a request whose Host is neither loopback nor the public
@@ -191,15 +210,26 @@ func (h *Hub) verifyToken(ctx context.Context, token string, r *http.Request) (*
 	if err != nil {
 		if reason, ok := ctx.Value(refusalKey).(*string); ok {
 			*reason = "unknown"
-			if errors.Is(err, identity.ErrRevoked) {
+			switch {
+			case errors.Is(err, identity.ErrRevoked):
 				*reason = "revoked"
+			case errors.Is(err, identity.ErrExpired):
+				*reason = "expired"
 			}
 		}
 		return nil, fmt.Errorf("%w: %v", auth.ErrInvalidToken, err)
 	}
+	// The curator connects at its own endpoint path, and nobody else does.
+	if (caller.Tier == identity.Curator) != (r.URL.Path == CuratorPath) {
+		if reason, ok := ctx.Value(refusalKey).(*string); ok {
+			*reason = "wrong_endpoint"
+		}
+		return nil, fmt.Errorf("%w: wrong endpoint for this credential", auth.ErrInvalidToken)
+	}
 	return &auth.TokenInfo{
-		UserID: caller.CredentialID,
-		Extra:  map[string]any{extraCaller: caller, extraAddress: clientAddress(r)},
+		Expiration: caller.Expires,
+		UserID:     caller.CredentialID,
+		Extra:      map[string]any{extraCaller: caller, extraAddress: clientAddress(r)},
 	}, nil
 }
 

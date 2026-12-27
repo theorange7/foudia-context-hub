@@ -6,7 +6,14 @@ The hub answers calls. It never wakes or runs an agent.
 
 ## Status
 
-Early. The first vertical slice works: one tool, `check_in`, runs through authentication, the tier and scope check, the audit chain and the in-memory storage adapter. The remaining tools, OAuth sign-in and the `hubctl` setup tool are not built yet.
+Early. The notebook works end to end against every storage adapter:
+
+- Seven agent tools: `check_in`, `checkpoint`, `read`, `list`, `sessions`, `add_entry` and `edit_page`.
+- A curator endpoint with five more: `curate_page`, `move`, `set_project_state`, `history` and `restore`.
+- Bearer-token credentials in three tiers, with grants on a space, a folder or a file.
+- An audit chain per space, a content copy of every accepted write, and a start-up reconcile.
+
+OAuth sign-in, the `hubctl` setup tool, alert delivery and releases are not built yet.
 
 ## Try it
 
@@ -47,7 +54,9 @@ Each adapter's test reads its target from environment variables and skips when t
 | `cmd/hub` | The server binary |
 | `internal/server` | The MCP server, the HTTP front and the tools |
 | `internal/identity` | Enrolment, authentication, authorisation and revocation |
+| `internal/notebook` | Documents, write rules, projects, content copies and restore |
 | `internal/audit` | The append-only audit chains |
+| `internal/lease` | The single-writer lease |
 | `internal/session` | Work sessions |
 | `internal/storage` | The storage contract and its adapters |
 | `internal/alert` | Alert delivery |

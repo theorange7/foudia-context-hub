@@ -18,6 +18,7 @@ import (
 
 	"github.com/theorange7/foudia-context-hub/internal/alert"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/lease"
 	"github.com/theorange7/foudia-context-hub/internal/server"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 	"github.com/theorange7/foudia-context-hub/internal/storage/memory"
@@ -63,6 +64,23 @@ func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	instance := memory.New("instance")
 	registry := identity.NewRegistry(instance, nil)
+	// One hub writes to an instance. A second hub that finds a live lease
+	// exits with an error.
+	held, err := lease.Acquire(ctx, instance, time.Minute, nil)
+	if err != nil {
+		if errors.Is(err, lease.ErrHeld) {
+			logAlerts{logger}.Notify(ctx, alert.Alert{Kind: alert.LeaseConflict, Time: time.Now().UTC()})
+		}
+		return err
+	}
+	defer func() { _ = held.Release(context.WithoutCancel(ctx)) }()
+	go func() {
+		if err := held.Heartbeat(ctx, 20*time.Second); err != nil {
+			logger.Error("lease lost, stopping", "error", err.Error())
+			stop()
+		}
+	}()
+
 	hub, err := server.New(ctx, server.Options{
 		PublicURL: *publicURL,
 		Version:   version,
@@ -84,6 +102,8 @@ func run() error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "development mode: nothing is kept after exit\nspace: dev\nbearer token, shown once: %s\n", token)
+
+	go hub.Run(ctx)
 
 	srv := &http.Server{Addr: *listen, Handler: hub.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
