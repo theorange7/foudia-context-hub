@@ -46,6 +46,37 @@ To create the buckets with Terraform, run `hubctl provision --terraform`, then l
 
 `hubctl help` lists every command and the exit codes. The admin commands reach the running hub over a Unix socket in the config directory, which only its owner can open.
 
+## Host it on Cloudflare
+
+The same hub runs in one Cloudflare Container behind a small Worker, at a public `workers.dev` address. It needs the Workers Paid plan, Docker, Node.js 22 or 24, and an instance of its own: two hubs never share one, and the lease stops a second from starting.
+
+```
+./hubctl init --config <dir> --instance hosted --adapter r2 --account-id <account-id> --space home \
+  --public-url https://context-hub.<your-subdomain>.workers.dev
+./hubctl provision --config <dir>
+./hubctl cloudflare --config <dir>
+cd deploy/cloudflare
+npm ci
+npx cf deploy --secrets-file <dir>/cloudflare-secrets.json
+rm <dir>/cloudflare-secrets.json
+```
+
+`hubctl cloudflare` writes the config and the keys to a file that only you can read. The deploy stores them as Worker secrets. To change a setting, change it in the config directory, then run those two commands again. A deploy with a new config or image stops the running hub cleanly and starts the new one.
+
+The hub sleeps after 45 minutes with no request, and the next request wakes it. After a crash it can take up to a minute to come back, because it waits for the old lease to run out. Until then a client gets a 503 and tries again.
+
+The admin commands run inside the container, through your Cloudflare login. No admin address is public. The hub has to be awake:
+
+```
+npx cf containers applications list
+npx cf containers applications instances list --application-id <application-id> --state active
+npx cf containers ssh <instance-id> -- /usr/local/bin/hubctl status
+```
+
+`verify-log` and `check-store` read the buckets directly, so run them on your own machine with `--config <dir>`.
+
+This setup is tested in Cloudflare's local runtime, and not yet on the live service. It uses the `durable-object` scheduling policy, which Cloudflare has in public beta.
+
 ## Get alerts
 
 The hub always writes alerts to its log. To get them in Telegram as well, create a bot with [@BotFather](https://t.me/BotFather), send the bot any message, and run:
@@ -141,6 +172,7 @@ Each adapter's test reads its target from environment variables and skips when t
 | `internal/admin` | The admin commands a running hub answers |
 | `internal/ctl` | The `hubctl` command line |
 | `internal/install` | Puts a hub binary and its unit in place |
+| `deploy/cloudflare` | The Worker and the image that host the hub on Cloudflare |
 
 ## Licence
 
