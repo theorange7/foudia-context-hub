@@ -59,6 +59,8 @@ The hub needs a public HTTPS address from a tunnel or a proxy. On GitHub, create
 
 `sign-in` reads the app's client secret from standard input and hides what you type. Restart the hub to apply the change.
 
+Behind a tunnel, set `client_address_header` in `hub.json` to the header that carries the caller's address, such as `Cf-Connecting-Ip`. Without it every caller shares one address, so they also share one rate limit, and `hubctl connections` cannot tell them apart.
+
 | | |
 |---|---|
 | Who can sign in | One GitHub account, matched by its number |

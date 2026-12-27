@@ -405,7 +405,7 @@ func TestAuthorizeRefusals(t *testing.T) {
 		"redirect, more path":  {"redirect_uri": app + "/more"},
 		"http redirect":        {"redirect_uri": "http://app.example.com/callback"},
 		"script redirect":      {"redirect_uri": "javascript:alert(1)"},
-		"header in the host":   {"client_id": f.docs.URL + "/client.json", "redirect_uri": "https://a;script-src/callback"},
+		"odd host":             {"client_id": f.docs.URL + "/client.json", "redirect_uri": "https://a;script-src/callback"},
 		"no PKCE":              {"code_challenge": ""},
 		"plain PKCE":           {"code_challenge_method": "plain"},
 		"no PKCE method":       {"code_challenge_method": ""},
@@ -451,6 +451,27 @@ func TestAnotherAccountIsRefused(t *testing.T) {
 	}
 	if err := (&GitHub{ClientID: "gh-app"}).Finish(context.Background(), "x", "y", "z"); err == nil {
 		t.Error("an unset owner passed")
+	}
+}
+
+func TestPickerHeaders(t *testing.T) {
+	f := newFixture(t)
+	resp, err := f.browser.Get(f.hub.URL + AuthorizePath + "?" + query(nil).Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = body(resp)
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "default-src 'none'") {
+		t.Errorf("policy = %q", csp)
+	}
+	// A real browser stopped at the picker when the client's return page
+	// redirected again.
+	if strings.Contains(csp, "form-action") {
+		t.Error("form-action blocks a client that redirects onwards")
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Errorf("headers = %v", resp.Header)
 	}
 }
 
@@ -719,6 +740,9 @@ func TestSignInRateLimit(t *testing.T) {
 		if a := f.emptyRequest(); a != want {
 			t.Errorf("request %d: %d, want %d", i+1, a, want)
 		}
+	}
+	if status, _ := f.start(map[string]string{"client_id": "stranger"}); status != http.StatusBadRequest {
+		t.Errorf("the sign-in page shares the token endpoint's count: %d", status)
 	}
 	f.pass(time.Minute)
 	if a := f.emptyRequest(); a != http.StatusBadRequest {

@@ -39,8 +39,8 @@ func (c Client) allows(redirect string) bool {
 	return false
 }
 
-// hostPattern keeps a host to letters a host name has. The host goes into a
-// security header, and url.Parse lets a semicolon through.
+// hostPattern keeps a host to letters a host name has. The owner reads the
+// host on the picker, and url.Parse lets far stranger ones through.
 var hostPattern = regexp.MustCompile(`^([A-Za-z0-9.-]+|\[::1\])(:[0-9]{1,5})?$`)
 
 // CheckRedirect reports whether an address may receive a code: https, or

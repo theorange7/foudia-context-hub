@@ -113,12 +113,17 @@ func TestSignInRules(t *testing.T) {
 		change func(*Config)
 		want   string
 	}{
-		"off":        {func(c *Config) { c.PublicURL, c.Auth.GitHubClientID, c.Auth.GitHubUserID = "", "", 0 }, ""},
-		"on":         {func(*Config) {}, ""},
-		"no user":    {func(c *Config) { c.Auth.GitHubUserID = 0 }, "go together"},
-		"minus user": {func(c *Config) { c.Auth.GitHubUserID = -1 }, "go together"},
-		"no app":     {func(c *Config) { c.Auth.GitHubClientID = "" }, "go together"},
-		"no address": {func(c *Config) { c.PublicURL = "" }, "public_url"},
+		"off":          {func(c *Config) { c.PublicURL, c.Auth.GitHubClientID, c.Auth.GitHubUserID = "", "", 0 }, ""},
+		"on":           {func(*Config) {}, ""},
+		"no user":      {func(c *Config) { c.Auth.GitHubUserID = 0 }, "go together"},
+		"minus user":   {func(c *Config) { c.Auth.GitHubUserID = -1 }, "go together"},
+		"no app":       {func(c *Config) { c.Auth.GitHubClientID = "" }, "go together"},
+		"no address":   {func(c *Config) { c.PublicURL = "" }, "public_url"},
+		"with a path":  {func(c *Config) { c.PublicURL = "https://hub.example.org/base" }, "public_url"},
+		"with a query": {func(c *Config) { c.PublicURL = "https://hub.example.org?x=1" }, "public_url"},
+		"two slashes":  {func(c *Config) { c.PublicURL = "https://hub.example.org//" }, "public_url"},
+		"plain http":   {func(c *Config) { c.PublicURL = "http://hub.example.org" }, "public_url"},
+		"one slash":    {func(c *Config) { c.PublicURL = "https://hub.example.org/" }, ""},
 		"bad client": {func(c *Config) {
 			c.Auth.Clients = []SignInClient{{ID: "acme", Name: "Acme", RedirectURIs: []string{"http://app.example.com/"}}}
 		}, "https"},

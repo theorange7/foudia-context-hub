@@ -532,11 +532,31 @@ func TestHubStartsWithSignIn(t *testing.T) {
 	out := m.ctl(ctl.ExitOK, "enrol", "--alias", "scribe", "--tier", "writer", "--grant", "write:home", "--sign-in")
 	contains(t, out, "no bearer token")
 	contains(t, m.ctl(ctl.ExitOK, "credentials"), "sign-in")
-	resp, err := http.Get("http://" + m.addr + "/.well-known/oauth-authorization-server")
-	if err != nil {
-		t.Fatal(err)
+	// A tunnel delivers a public request on loopback with the public host.
+	send := func(method, path, host, token, body string) *http.Response {
+		req, err := http.NewRequest(method, "http://"+m.addr+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
 	}
-	defer func() { _ = resp.Body.Close() }()
+	agent := m.enrol("--alias", "headless", "--tier", "writer", "--grant", "write:home")
+	const hello = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}`
+	for host, want := range map[string]int{"hub.example.org": http.StatusOK, "evil.example.com": http.StatusForbidden} {
+		if resp := send("POST", "/mcp", host, agent.Token, hello); resp.StatusCode != want {
+			t.Errorf("host %s: %d, want %d", host, resp.StatusCode, want)
+		}
+	}
+	resp := send("GET", "/.well-known/oauth-authorization-server", "hub.example.org", "", "")
 	var doc struct{ Issuer string }
 	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil || doc.Issuer != "https://hub.example.org" {
 		t.Errorf("metadata = %+v, %v", doc, err)

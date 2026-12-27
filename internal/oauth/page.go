@@ -52,15 +52,12 @@ button { font: inherit; padding: .6rem 1.2rem; margin-right: .5rem; }
 {{end}}
 `))
 
-func (s *Server) page(w http.ResponseWriter, status int, name, formTo string, data map[string]any) {
+func (s *Server) page(w http.ResponseWriter, status int, name string, data map[string]any) {
 	nonce := random()
 	data["Nonce"] = nonce
+	// There is no form-action. A browser applies it to every redirect after the
+	// form, so it would stop a client that sends the owner on to another site.
 	csp := "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'nonce-" + nonce + "'"
-	if formTo != "" {
-		// A browser applies form-action to the redirect after the form too,
-		// so the client's own address has to be on the list.
-		csp += "; form-action 'self' " + formTo
-	}
 	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
@@ -79,7 +76,7 @@ func spoken(d time.Duration) string {
 }
 
 func (s *Server) refusePage(w http.ResponseWriter, status int, message string) {
-	s.page(w, status, "refused", "", map[string]any{"Title": "The sign-in stopped", "Message": message})
+	s.page(w, status, "refused", map[string]any{"Title": "The sign-in stopped", "Message": message})
 }
 
 func (s *Server) choicePage(w http.ResponseWriter, f *flow) {
@@ -100,11 +97,7 @@ func (s *Server) choicePage(w http.ResponseWriter, f *flow) {
 	if choices == nil {
 		choices = []identity.Caller{}
 	}
-	formTo := u.Scheme + "://" + u.Host
-	if u.Hostname() == "::1" {
-		formTo = "http:" // the header has no way to write an IPv6 address
-	}
-	s.page(w, http.StatusOK, "choose", formTo, map[string]any{
+	s.page(w, http.StatusOK, "choose", map[string]any{
 		"Title": "Let this client use the hub?", "Client": f.client, "Source": source, "Host": u.Host,
 		"Loopback": u.Scheme == "http", "Curator": curator, "Lasts": spoken(s.opts.CuratorTTL),
 		"Choices": choices, "Flow": f.id, "Form": f.form, "Action": ChoosePath,

@@ -123,6 +123,9 @@ func (r *run) signIn() func(context.Context) error {
 				fmt.Fprintln(w, "sign-in is off from the hub's next start")
 				return
 			}
+			if c.ClientAddressHeader == "" {
+				fmt.Fprintln(w, "note: client_address_header is empty, so behind a tunnel every caller shares one address and one rate limit")
+			}
 			fmt.Fprintf(w, "sign-in is on from the hub's next start\nthe GitHub app's callback address: %s\nnext: hubctl enrol --sign-in\n", callback)
 		})
 	}

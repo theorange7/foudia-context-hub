@@ -129,8 +129,10 @@ type code struct {
 
 // Server is the authorization server.
 type Server struct {
-	opts  Options
-	limit limiter
+	opts Options
+	// Refreshes have their own count. Behind a tunnel every caller can share
+	// one address, and a stranger at the sign-in page must not stop them.
+	limit, tokenLimit limiter
 
 	// change orders everything that rewrites a binding or a client.
 	change sync.Mutex
@@ -167,7 +169,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		opts.PerMinute = 60
 	}
 	s := &Server{
-		opts: opts, limit: limiter{max: opts.PerMinute, now: opts.Now},
+		opts: opts, limit: limiter{max: opts.PerMinute, now: opts.Now}, tokenLimit: limiter{max: opts.PerMinute, now: opts.Now},
 		bindings: map[string]*binding{}, known: map[string]Client{},
 		flows: map[string]*flow{}, codes: map[string]*code{}, retries: map[string]retry{},
 	}
@@ -188,9 +190,13 @@ func (s *Server) Mount(mux *http.ServeMux) {
 		"POST " + TokenPath:    s.token,
 		"POST " + RegisterPath: s.register,
 	} {
+		limit := &s.limit
+		if pattern == "POST "+TokenPath {
+			limit = &s.tokenLimit
+		}
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			secure(w)
-			ok, first := s.limit.allow(s.opts.Address(r))
+			ok, first := limit.allow(s.opts.Address(r))
 			if !ok {
 				if first {
 					s.opts.Logger.LogAttrs(r.Context(), slog.LevelWarn, "signin_rate_limited", slog.String("address", s.opts.Address(r)))

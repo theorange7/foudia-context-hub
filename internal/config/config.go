@@ -198,8 +198,8 @@ func (c *Config) Validate() error {
 		bad("listen must be a loopback address and port, such as 127.0.0.1:8787. A tunnel or proxy supplies the public address")
 	}
 	if c.PublicURL != "" {
-		if u, err := url.Parse(c.PublicURL); err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" {
-			bad("public_url must be an https address with no path")
+		if u, err := url.Parse(c.PublicURL); err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			bad("public_url must be an https address with nothing after the host")
 		}
 	}
 	if c.AdminSocket == "" {
