@@ -130,6 +130,9 @@ type Space struct {
 
 	// mu is the sequencer: it orders every write in the space.
 	mu sync.Mutex
+	// unsettled is true after a write failed part way. The next write
+	// finishes it first.
+	unsettled bool
 }
 
 // Open opens a space. Content copies and the audit chain go to locked,
@@ -177,6 +180,11 @@ func writeKey(op Op) string {
 func (s *Space) once(ctx context.Context, op Op, fn func() (Result, error)) (Result, error) {
 	if !writeIDPattern.MatchString(op.WriteID) {
 		return Result{}, fmt.Errorf("%w: write_id must be 8 to 128 characters of letters, digits and . _ : -", ErrInvalid)
+	}
+	if s.unsettled {
+		if err := s.Reconcile(ctx); err != nil {
+			return Result{}, err
+		}
 	}
 	key := writeKey(op)
 	if obj, err := s.files.Read(ctx, key); err == nil {
@@ -262,6 +270,7 @@ func (s *Space) put(ctx context.Context, op Op, path, text, base string, mutate 
 		return "", fmt.Errorf("notebook: content copy: %w", err)
 	}
 	now := s.now().UTC()
+	s.unsettled = true
 	if _, err := s.chain.Append(ctx, audit.Record{
 		Time:       now,
 		Credential: op.Actor.CredentialID,
@@ -299,11 +308,13 @@ func (s *Space) put(ctx context.Context, op Op, path, text, base string, mutate 
 	if err := s.saveStamp(ctx, path, st); err != nil {
 		return "", fmt.Errorf("notebook: stamp write: %w", err)
 	}
+	s.unsettled = false
 	return fp, nil
 }
 
 // remove deletes a file and its stamp, with an audit record first.
 func (s *Space) remove(ctx context.Context, op Op, path, base string) error {
+	s.unsettled = true
 	if _, err := s.chain.Append(ctx, audit.Record{
 		Time:       s.now().UTC(),
 		Credential: op.Actor.CredentialID,
@@ -317,17 +328,31 @@ func (s *Space) remove(ctx context.Context, op Op, path, base string) error {
 	}); err != nil {
 		return err
 	}
+	return s.finishRemove(ctx, path)
+}
+
+func (s *Space) finishRemove(ctx context.Context, path string) error {
 	if err := s.files.Delete(ctx, fileKey(path)); err != nil {
 		return err
 	}
-	return s.files.Delete(ctx, stampKey(path))
+	if err := s.files.Delete(ctx, stampKey(path)); err != nil {
+		return err
+	}
+	s.unsettled = false
+	return nil
 }
 
-// Reconcile checks the last record of the chain against the file it names
-// and finishes a write that was cut short.
+// Reconcile checks the newest record that changed a file against the file
+// it names, and finishes a write that was cut short. No write starts until
+// the one before it is whole, so only the newest can be unfinished. Records
+// of reads and refusals may follow it.
 func (s *Space) Reconcile(ctx context.Context) error {
-	last := s.chain.Last()
+	if err := s.chain.Settle(ctx); err != nil {
+		return err
+	}
+	last := s.chain.LastWrite()
 	if last == 0 {
+		s.unsettled = false
 		return nil
 	}
 	rec, err := s.chain.Read(ctx, last)
@@ -340,7 +365,12 @@ func (s *Space) Reconcile(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if ok && doc.Fingerprint == rec.NewFP {
+		st, existed, err := s.stamp(ctx, rec.Path)
+		if err != nil {
+			return err
+		}
+		if ok && doc.Fingerprint == rec.NewFP && existed && st.Fingerprint == rec.NewFP {
+			s.unsettled = false
 			return nil
 		}
 		copied, err := s.locked.Read(ctx, copyKey(rec.NewFP))
@@ -350,20 +380,16 @@ func (s *Space) Reconcile(ctx context.Context) error {
 		if _, err := s.files.Write(ctx, fileKey(rec.Path), copied.Data, storage.Always()); err != nil {
 			return err
 		}
-		st, existed, err := s.stamp(ctx, rec.Path)
-		if err != nil {
-			return err
-		}
 		if !existed {
 			st = Stamp{Kind: KindOf(rec.Path), CreatedBy: rec.Alias, CreatedAt: rec.Time}
 		}
 		st.EditedBy, st.EditedAt, st.Fingerprint = rec.Alias, rec.Time, rec.NewFP
-		return s.saveStamp(ctx, rec.Path, st)
-	case "remove":
-		if err := s.files.Delete(ctx, fileKey(rec.Path)); err != nil {
+		if err := s.saveStamp(ctx, rec.Path, st); err != nil {
 			return err
 		}
-		return s.files.Delete(ctx, stampKey(rec.Path))
+		s.unsettled = false
+	case "remove":
+		return s.finishRemove(ctx, rec.Path)
 	}
 	return nil
 }
