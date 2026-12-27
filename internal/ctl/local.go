@@ -133,11 +133,13 @@ func (r *run) provision() func(context.Context) error {
 		}
 		token := r.Getenv("CLOUDFLARE_API_TOKEN")
 		if *fromStdin {
-			line, err := bufio.NewReader(io.LimitReader(r.Stdin, 4096)).ReadString('\n')
+			err := r.readSecret(ctx, "admin token (hidden): ", func() (err error) {
+				token, err = bufio.NewReader(io.LimitReader(r.Stdin, 4096)).ReadString('\n')
+				return err
+			})
 			if err != nil && !errors.Is(err, io.EOF) {
 				return err
 			}
-			token = line
 		}
 		token = strings.TrimSpace(token)
 		if token == "" {
@@ -167,7 +169,7 @@ func (r *run) provision() func(context.Context) error {
 
 func (r *run) storageKey() func(context.Context) error {
 	ref := r.fs.String("ref", "", "the credential's name in hub.json, such as instance or space-home")
-	return func(context.Context) error {
+	return func(ctx context.Context) error {
 		if err := r.need("ref"); err != nil {
 			return err
 		}
@@ -190,7 +192,11 @@ func (r *run) storageKey() func(context.Context) error {
 		var key config.StorageKey
 		dec := json.NewDecoder(io.LimitReader(r.Stdin, 64<<10))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&key); err != nil || key == (config.StorageKey{}) {
+		err = r.readSecret(ctx, "storage key as JSON (hidden): ", func() error { return dec.Decode(&key) })
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil || key == (config.StorageKey{}) {
 			return refused("standard input holds no storage key. It takes JSON with access_key_id and secret_access_key, or account_name and account_key, or credentials_file")
 		}
 		s, err := config.LoadSecrets(r.dir)

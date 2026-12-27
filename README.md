@@ -40,7 +40,7 @@ go build -o hubctl ./cmd/hubctl
 ./hubctl enrol --alias my-agent --tier writer --grant write:home
 ```
 
-`provision` reads an admin token from `CLOUDFLARE_API_TOKEN`, or from standard input with `--admin-token-stdin`. The token needs the permissions Workers R2 Storage Write and Account API Tokens Write. It is used once and never saved. The hub itself runs on one key per bucket, which can reach objects in that bucket and nothing else.
+`provision` reads an admin token from `CLOUDFLARE_API_TOKEN`, or from standard input with `--admin-token-stdin`, which hides what you type. The token needs the permissions Workers R2 Storage Write and Account API Tokens Write. It is used once and never saved. The hub itself runs on one key per bucket, which can reach objects in that bucket and nothing else.
 
 To create the buckets with Terraform, run `hubctl provision --terraform`, then load each key with `hubctl storage-key`.
 
