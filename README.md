@@ -57,11 +57,11 @@ The same hub runs in one Cloudflare Container behind a small Worker, at a public
 ./hubctl cloudflare --config <dir>
 cd deploy/cloudflare
 npm ci
-npx cf deploy --secrets-file <dir>/cloudflare-secrets.json
+npm run deploy -- --secrets-file <dir>/cloudflare-secrets.json
 rm <dir>/cloudflare-secrets.json
 ```
 
-`hubctl cloudflare` writes the config and the keys to a file that only you can read. The deploy stores them as Worker secrets. To change a setting, change it in the config directory, then run those two commands again. A deploy with a new config or image stops the running hub cleanly and starts the new one.
+`hubctl cloudflare` writes the config and the keys to a file that only you can read. The deploy stores them as Worker secrets. To change a setting, change it in the config directory, then run those two commands again. A deploy with a new config or image stops the running hub cleanly and starts the new one. Use `npm run deploy` for this. A plain `cf deploy` can leave the running hub on its old config and keys for up to five minutes.
 
 The hub sleeps after 45 minutes with no request, and the next request wakes it. After a crash it can take up to a minute to come back, because it waits for the old lease to run out. Until then a client gets a 503 and tries again.
 
@@ -75,7 +75,7 @@ npx cf containers ssh <instance-id> -- /usr/local/bin/hubctl status
 
 `verify-log` and `check-store` read the buckets directly, so run them on your own machine with `--config <dir>`.
 
-This setup is tested in Cloudflare's local runtime, and not yet on the live service. It uses the `durable-object` scheduling policy, which Cloudflare has in public beta.
+This setup uses the `durable-object` scheduling policy, which Cloudflare has in public beta.
 
 ## Get alerts
 
