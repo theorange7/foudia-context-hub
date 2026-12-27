@@ -14,7 +14,7 @@ Early. The notebook works end to end against every storage adapter:
 - An audit chain per space, a content copy of every accepted write, and a start-up reconcile.
 - `hubctl`, which sets up an instance and administers it.
 
-Releases are not built yet. Browser sign-in is tested against a stand-in for GitHub, and not yet against the live service. `hubctl` provisions Cloudflare R2 only so far.
+Releases are not built yet. `hubctl` provisions Cloudflare R2 only so far.
 
 ## Try it
 
