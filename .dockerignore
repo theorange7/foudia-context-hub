@@ -1,0 +1,6 @@
+# Only what the image is built from. Local config and secrets stay out.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
