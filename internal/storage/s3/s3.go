@@ -164,21 +164,27 @@ func (s *Store) List(ctx context.Context, prefix, cursor string, limit int) (sto
 	}
 	in := &awss3.ListObjectsV2Input{Bucket: &s.opts.Bucket, Prefix: &prefix, MaxKeys: aws.Int32(int32(limit))}
 	if cursor != "" {
-		in.StartAfter = &cursor
+		// The store's own token is the only safe way to resume. R2 lists "10"
+		// before "1", and resuming after the key "1" returns "10" again.
+		in.ContinuationToken = &cursor
 	}
 	out, err := s.client.ListObjectsV2(ctx, in)
 	if err != nil {
+		if code := codeOf(err); cursor != "" && (code == "InvalidContinuation" || code == "InvalidArgument") {
+			return storage.Page{}, fmt.Errorf("s3: list %s: %w", prefix, storage.ErrCursor)
+		}
 		return storage.Page{}, fmt.Errorf("s3: list %s: %w", prefix, err)
 	}
 	var page storage.Page
 	for _, o := range out.Contents {
 		page.Keys = append(page.Keys, aws.ToString(o.Key))
 	}
-	// The contract promises byte order. Not every S3-compatible store
-	// documents its order, so the adapter sorts each page itself.
 	sort.Strings(page.Keys)
-	if aws.ToBool(out.IsTruncated) && len(page.Keys) > 0 {
-		page.Next = page.Keys[len(page.Keys)-1]
+	if aws.ToBool(out.IsTruncated) {
+		page.Next = aws.ToString(out.NextContinuationToken)
+		if page.Next == "" {
+			return storage.Page{}, fmt.Errorf("s3: list %s: the store has more keys but gave no token to reach them", prefix)
+		}
 	}
 	return page, nil
 }

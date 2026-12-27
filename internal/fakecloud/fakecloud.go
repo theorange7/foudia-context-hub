@@ -6,6 +6,7 @@ package fakecloud
 import (
 	"crypto/md5"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -264,26 +265,47 @@ func (c *Cloud) s3(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// listPosition is where R2 lists a key. A key's end sorts just after "9", so
+// a key can come after longer keys that begin with it. Seen on the live
+// service in December 2026.
+func listPosition(key string) string { return key + "9\xff" }
+
 func (b *bucket) list(w http.ResponseWriter, r *http.Request) {
 	type item struct{ Key string }
 	var out struct {
 		XMLName     xml.Name `xml:"ListBucketResult"`
 		IsTruncated bool
 		Contents    []item
+
+		NextContinuationToken string `xml:",omitempty"`
 	}
 	q := r.URL.Query()
 	limit, err := strconv.Atoi(q.Get("max-keys"))
 	if err != nil {
 		limit = 1000
 	}
+	// Resuming after a key seeks to the key's own bytes, so it returns longer
+	// keys that begin with it even where the listing had shown them already.
+	after := q.Get("start-after")
+	if q.Has("continuation-token") {
+		last, err := base64.URLEncoding.DecodeString(q.Get("continuation-token"))
+		if err != nil {
+			s3Error(w, http.StatusBadRequest, "InvalidContinuation")
+			return
+		}
+		after = listPosition(string(last))
+	}
 	for k := range b.objects {
-		if strings.HasPrefix(k, q.Get("prefix")) && k > q.Get("start-after") {
+		if strings.HasPrefix(k, q.Get("prefix")) && listPosition(k) > after && k != after {
 			out.Contents = append(out.Contents, item{k})
 		}
 	}
-	sort.Slice(out.Contents, func(i, j int) bool { return out.Contents[i].Key < out.Contents[j].Key })
+	sort.Slice(out.Contents, func(i, j int) bool {
+		return listPosition(out.Contents[i].Key) < listPosition(out.Contents[j].Key)
+	})
 	if len(out.Contents) > limit {
 		out.Contents, out.IsTruncated = out.Contents[:limit], true
+		out.NextContinuationToken = base64.URLEncoding.EncodeToString([]byte(out.Contents[limit-1].Key))
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(out)

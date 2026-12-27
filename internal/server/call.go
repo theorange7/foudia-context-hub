@@ -15,6 +15,7 @@ import (
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
 	"github.com/theorange7/foudia-context-hub/internal/session"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 // errNotFound is the one answer for a path that is missing and for one the
@@ -209,6 +210,8 @@ func (c *call) failed(ctx context.Context, err error) error {
 		return c.refuse("archived", "the project is archived and accepts no writes")
 	case errors.Is(err, notebook.ErrExists):
 		return c.refuse("exists", "already exists")
+	case errors.Is(err, storage.ErrCursor):
+		return c.refuse("invalid", "that cursor did not come from this listing. Leave cursor out to start again")
 	case errors.Is(err, notebook.ErrNotFound), errors.Is(err, notebook.ErrBadPath):
 		c.outcome = "not_found"
 		return errNotFound

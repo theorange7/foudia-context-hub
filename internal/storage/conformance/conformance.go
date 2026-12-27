@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -186,45 +187,54 @@ func Checks() []Check {
 			}
 			return nil
 		}},
-		{"list returns a prefix in key order, in pages", func(ctx context.Context, store storage.Store, prefix string) error {
-			key := func(name string) string { return prefix + name }
-			names := []string{"list/b", "list/a/2", "list/a/1", "list/c", "list/a/10", "list/Z", "list/0", "listing"}
-			var want []string
-			for _, n := range names {
-				if _, err := store.Write(ctx, key(n), []byte(n), storage.IfAbsent()); err != nil {
+		{"list returns each key under a prefix once, in pages", func(ctx context.Context, store storage.Store, prefix string) error {
+			names := []string{"b", "a/2", "a/1", "c", "a/10", "a/100", "a", "a.md", "Z", "0"}
+			for _, n := range append(names, "../listing") {
+				key := prefix + "list/" + n
+				if n == "../listing" {
+					key = prefix + "listing"
+				}
+				if _, err := store.Write(ctx, key, []byte(n), storage.IfAbsent()); err != nil {
 					return err
 				}
-				if n != "listing" {
-					want = append(want, key(n))
+			}
+			sort.Strings(names)
+			for _, limit := range []int{1, 2, 3, 1000} {
+				got, err := listAll(ctx, store, prefix+"list/", limit, len(names))
+				if err != nil {
+					return fmt.Errorf("at %d a page: %w", limit, err)
+				}
+				// The one departure from byte order that the contract allows.
+				for i := 1; i < len(got); i++ {
+					if got[i-1] > got[i] && !strings.HasPrefix(got[i-1], got[i]) {
+						return fmt.Errorf("at %d a page, %s came before %s", limit, got[i-1], got[i])
+					}
+				}
+				sort.Strings(got)
+				if fmt.Sprint(got) != fmt.Sprint(names) {
+					return fmt.Errorf("at %d a page, list = %v, want each of %v once", limit, got, names)
 				}
 			}
-			sort.Strings(want)
-			var got []string
-			cursor := ""
-			pages := 0
-			for {
-				page, err := store.List(ctx, key("list/"), cursor, 3)
+			return nil
+		}},
+		{"list returns numbered records in order", func(ctx context.Context, store storage.Store, prefix string) error {
+			var want []string
+			for _, n := range []int{1, 2, 9, 10, 11, 100} {
+				want = append(want, fmt.Sprintf("%016d.json", n))
+			}
+			for i := len(want) - 1; i >= 0; i-- {
+				if _, err := store.Write(ctx, prefix+"log/"+want[i], []byte("x"), storage.IfAbsent()); err != nil {
+					return err
+				}
+			}
+			for _, limit := range []int{1, 4} {
+				got, err := listAll(ctx, store, prefix+"log/", limit, len(want))
 				if err != nil {
 					return err
 				}
-				if len(page.Keys) > 3 {
-					return fmt.Errorf("a page holds %d keys, over the limit of 3", len(page.Keys))
+				if fmt.Sprint(got) != fmt.Sprint(want) {
+					return fmt.Errorf("at %d a page, list = %v, want %v", limit, got, want)
 				}
-				got = append(got, page.Keys...)
-				pages++
-				if page.Next == "" {
-					break
-				}
-				if pages > len(names) {
-					return errors.New("list does not end")
-				}
-				cursor = page.Next
-			}
-			if fmt.Sprint(got) != fmt.Sprint(want) {
-				return fmt.Errorf("list =\n%v\nwant\n%v", got, want)
-			}
-			if pages < 3 {
-				return fmt.Errorf("list used %d pages for 7 keys at 3 a page", pages)
 			}
 			return nil
 		}},
@@ -275,4 +285,28 @@ func Checks() []Check {
 			return nil
 		}},
 	}
+}
+
+// listAll reads a listing to its end and returns the keys without prefix.
+func listAll(ctx context.Context, store storage.Store, prefix string, limit, want int) ([]string, error) {
+	var out []string
+	cursor := ""
+	// A store may end on an empty page.
+	for pages := 0; pages <= want+1; pages++ {
+		page, err := store.List(ctx, prefix, cursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(page.Keys) > limit {
+			return nil, fmt.Errorf("a page holds %d keys", len(page.Keys))
+		}
+		for _, k := range page.Keys {
+			out = append(out, strings.TrimPrefix(k, prefix))
+		}
+		if page.Next == "" {
+			return out, nil
+		}
+		cursor = page.Next
+	}
+	return nil, fmt.Errorf("list does not end. It returned %v", out)
 }

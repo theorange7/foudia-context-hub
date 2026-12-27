@@ -248,6 +248,10 @@ func TestFreshInstanceFromHubctlAlone(t *testing.T) {
 		t.Fatal("the page was not written")
 	}
 
+	// A made-up cursor is the caller's mistake, not a storage failure.
+	_, body = m.call(agent.Token, "list", map[string]any{"space": "home", "cursor": "made-up"})
+	contains(t, body, "that cursor did not come from this listing")
+
 	// The locks are now provable, with objects behind them.
 	contains(t, m.ctl(ctl.ExitOK, "check-store", "--space", "home"), "audit/ enforced", "copies/ enforced")
 

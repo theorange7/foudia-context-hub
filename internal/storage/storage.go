@@ -23,6 +23,8 @@ var (
 	// ErrLocked means the store's write-once lock refused an unconditional
 	// write over an existing key.
 	ErrLocked = errors.New("storage: refused by the write-once lock")
+	// ErrCursor means a listing's cursor did not come from this store.
+	ErrCursor = errors.New("storage: not a cursor from this store")
 )
 
 // Condition says when a write may land.
@@ -63,10 +65,11 @@ type Object struct {
 	Version VersionToken
 }
 
-// Page is one page of a listing, in ascending key order.
+// Page is one page of a listing.
 type Page struct {
 	Keys []string
-	// Next is the cursor for the following page, or empty at the end.
+	// Next is the cursor for the following page, or empty at the end. Only
+	// the store can read it.
 	Next string
 }
 
@@ -92,8 +95,10 @@ type Description struct {
 
 // Store is one container in a backing store.
 //
-// A read right after a write returns that write. Keys are ASCII. Listing is
-// in ascending byte order of the key.
+// A read right after a write returns that write. Keys are ASCII. A
+// listing returns each key once, in ascending byte order with one exception:
+// a store may place a key after longer keys that begin with it, as R2 does.
+// Keys of one fixed width are always in order.
 type Store interface {
 	Read(ctx context.Context, key string) (Object, error)
 	Write(ctx context.Context, key string, data []byte, cond Condition) (VersionToken, error)

@@ -1,10 +1,13 @@
 package s3_test
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 
 	"github.com/theorange7/foudia-context-hub/internal/fakecloud"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
 	"github.com/theorange7/foudia-context-hub/internal/storage/conformance"
 	"github.com/theorange7/foudia-context-hub/internal/storage/s3"
 )
@@ -56,4 +59,16 @@ func TestConformanceFake(t *testing.T) {
 		t.Fatal(err)
 	}
 	conformance.Run(t, store)
+}
+
+func TestListRefusesAForeignCursor(t *testing.T) {
+	cloud := fakecloud.New(t)
+	id, secret := cloud.AddBucket("demo")
+	store, err := s3.New(s3.Options{Adapter: "r2", Bucket: "demo", Region: "auto", Endpoint: cloud.URL, PathStyle: true, AccessKeyID: id, SecretAccessKey: secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.List(context.Background(), "a/", "not a cursor", 10); !errors.Is(err, storage.ErrCursor) {
+		t.Fatalf("err = %v, want ErrCursor", err)
+	}
 }

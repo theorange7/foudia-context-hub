@@ -886,7 +886,7 @@ func (s *Space) ChangesSince(ctx context.Context, since time.Time) ([]Change, er
 	return out, err
 }
 
-// List returns file paths under a prefix in key order. The cursor is the
+// List returns file paths under a prefix, each once. The cursor is the
 // next value of the page before, passed back unchanged.
 func (s *Space) List(ctx context.Context, prefix, cursor string, limit int) (paths []string, next string, err error) {
 	page, err := s.files.List(ctx, fileKey(prefix), cursor, limit)
