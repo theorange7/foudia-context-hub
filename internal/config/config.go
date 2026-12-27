@@ -1,0 +1,373 @@
+// Package config reads and writes an instance's config directory. The
+// directory holds hub.json, which names no secret, and secrets.json.
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/theorange7/foudia-context-hub/internal/notebook"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
+)
+
+// File names inside the config directory.
+const (
+	HubFile     = "hub.json"
+	SecretsFile = "secrets.json"
+)
+
+// maxSocketPath is the longest Unix socket path macOS accepts.
+const maxSocketPath = 103
+
+// Duration is a time.Duration written as text, such as "30m".
+type Duration time.Duration
+
+// MarshalJSON writes the duration as text.
+func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(time.Duration(d).String()) }
+
+// UnmarshalJSON reads a duration from text.
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return errors.New(`a duration is text such as "30m"`)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// Lock is the write-once protection that provisioning set up.
+type Lock struct {
+	Kind      string   `json:"kind"`
+	Prefixes  []string `json:"prefixes,omitempty"`
+	Removable bool     `json:"removable,omitempty"`
+}
+
+// Storage returns the lock in the storage contract's terms.
+func (l *Lock) Storage() storage.Lock {
+	if l == nil {
+		return storage.Lock{Kind: "none"}
+	}
+	return storage.Lock{Kind: l.Kind, Prefixes: l.Prefixes, Removable: l.Removable}
+}
+
+// Storage says where the instance keeps its state.
+type Storage struct {
+	// Adapter is r2, s3, gcs or azure.
+	Adapter string `json:"adapter"`
+	// AccountID is the Cloudflare account, for r2.
+	AccountID string `json:"account_id,omitempty"`
+	// Jurisdiction is the R2 jurisdiction, such as eu. Empty is the default.
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+	// Endpoint overrides the service address.
+	Endpoint  string `json:"endpoint,omitempty"`
+	Region    string `json:"region,omitempty"`
+	PathStyle bool   `json:"path_style,omitempty"`
+	// ChecksumMode is empty or when_required.
+	ChecksumMode string `json:"checksum_mode,omitempty"`
+
+	InstanceContainer string `json:"instance_container"`
+	CredentialRef     string `json:"credential_ref"`
+	Lock              *Lock  `json:"lock,omitempty"`
+}
+
+// Space binds one space to its container and its own credential.
+type Space struct {
+	Slug      string `json:"slug"`
+	Container string `json:"container"`
+	// LockedContainer holds the content copies and the audit chain on a
+	// store that cannot lock a prefix.
+	LockedContainer string `json:"locked_container,omitempty"`
+	CredentialRef   string `json:"credential_ref"`
+	Lock            *Lock  `json:"lock,omitempty"`
+}
+
+// Config is hub.json.
+type Config struct {
+	Instance  string `json:"instance"`
+	Listen    string `json:"listen"`
+	PublicURL string `json:"public_url,omitempty"`
+	// AdminSocket is where hubctl reaches the hub. A relative path is
+	// inside the config directory.
+	AdminSocket string `json:"admin_socket"`
+	// ClientAddressHeader names the header in which a local proxy or tunnel
+	// puts the caller's address. It is read only from a loopback peer.
+	ClientAddressHeader string  `json:"client_address_header,omitempty"`
+	Storage             Storage `json:"storage"`
+	Spaces              []Space `json:"spaces"`
+	Auth                struct {
+		CuratorTTL Duration `json:"curator_ttl"`
+	} `json:"auth"`
+	Sessions struct {
+		IdleTimeout Duration `json:"idle_timeout"`
+	} `json:"sessions"`
+	Lease struct {
+		TTL       Duration `json:"ttl"`
+		Heartbeat Duration `json:"heartbeat"`
+	} `json:"lease"`
+	FlagWords []string `json:"flag_words"`
+}
+
+// StorageKey is one runtime storage credential.
+type StorageKey struct {
+	AccessKeyID     string `json:"access_key_id,omitempty"`
+	SecretAccessKey string `json:"secret_access_key,omitempty"`
+	// AccountName and AccountKey are for azure.
+	AccountName string `json:"account_name,omitempty"`
+	AccountKey  string `json:"account_key,omitempty"`
+	// CredentialsFile is a service account key file, for gcs.
+	CredentialsFile string `json:"credentials_file,omitempty"`
+}
+
+// Secrets is secrets.json.
+type Secrets struct {
+	Storage map[string]StorageKey `json:"storage"`
+}
+
+// Defaults returns a config with every default set.
+func Defaults(instance string) *Config {
+	c := &Config{Instance: instance, Listen: "127.0.0.1:8787", AdminSocket: "admin.sock", Spaces: []Space{}, FlagWords: []string{}}
+	c.Auth.CuratorTTL = Duration(time.Hour)
+	c.Sessions.IdleTimeout = Duration(30 * time.Minute)
+	c.Lease.TTL = Duration(time.Minute)
+	c.Lease.Heartbeat = Duration(20 * time.Second)
+	return c
+}
+
+var containerPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+var accountPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// Validate checks the config on its own, without reaching the store.
+func (c *Config) Validate() error {
+	var errs []error
+	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	if !notebook.SlugPattern.MatchString(c.Instance) {
+		bad("instance must be a slug such as personal")
+	}
+	host, _, err := net.SplitHostPort(c.Listen)
+	if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() {
+		bad("listen must be a loopback address and port, such as 127.0.0.1:8787. A tunnel or proxy supplies the public address")
+	}
+	if c.PublicURL != "" {
+		if u, err := url.Parse(c.PublicURL); err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" {
+			bad("public_url must be an https address with no path")
+		}
+	}
+	if c.AdminSocket == "" {
+		bad("admin_socket is required")
+	}
+	switch c.Storage.Adapter {
+	case "r2":
+		if c.Storage.Endpoint == "" && !accountPattern.MatchString(c.Storage.AccountID) {
+			bad("r2 needs account_id, 32 hex characters")
+		}
+	case "s3":
+		if c.Storage.Region == "" {
+			bad("s3 needs a region")
+		}
+	case "azure":
+		if c.Storage.Endpoint == "" {
+			bad("azure needs an endpoint, the account's blob address")
+		}
+	case "gcs":
+	default:
+		bad("storage adapter must be r2, s3, gcs or azure")
+	}
+	if c.Storage.ChecksumMode != "" && c.Storage.ChecksumMode != "when_required" {
+		bad("checksum_mode must be empty or when_required")
+	}
+	if c.Auth.CuratorTTL <= 0 || c.Sessions.IdleTimeout <= 0 || c.Lease.Heartbeat <= 0 || c.Lease.TTL < 2*c.Lease.Heartbeat {
+		bad("every duration must be positive, and the lease ttl at least twice its heartbeat")
+	}
+
+	containers, refs, slugs := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	container := func(what, name string) {
+		if !containerPattern.MatchString(name) {
+			bad("%s: container %q is not a valid name", what, name)
+		} else if containers[name] {
+			bad("%s: container %q is already in use. Each space has its own", what, name)
+		}
+		containers[name] = true
+	}
+	ref := func(what, name string) {
+		if name == "" || refs[name] {
+			bad("%s: credential_ref must be set and used once. Each space has its own credential", what)
+		}
+		refs[name] = true
+	}
+	container("instance", c.Storage.InstanceContainer)
+	ref("instance", c.Storage.CredentialRef)
+	if len(c.Spaces) == 0 {
+		bad("at least one space is required")
+	}
+	for _, s := range c.Spaces {
+		what := "space " + s.Slug
+		if !notebook.SlugPattern.MatchString(s.Slug) || slugs[s.Slug] {
+			bad("%s: the slug must be valid and used once", what)
+		}
+		slugs[s.Slug] = true
+		container(what, s.Container)
+		if s.LockedContainer != "" {
+			container(what, s.LockedContainer)
+		}
+		ref(what, s.CredentialRef)
+	}
+	return errors.Join(errs...)
+}
+
+// S3Endpoint returns the address of an S3 or R2 store.
+func (s Storage) S3Endpoint() string {
+	if s.Endpoint != "" || s.Adapter != "r2" {
+		return s.Endpoint
+	}
+	host := s.AccountID
+	if s.Jurisdiction != "" {
+		host += "." + s.Jurisdiction
+	}
+	return "https://" + host + ".r2.cloudflarestorage.com"
+}
+
+// SocketPath returns the admin socket's full path.
+func (c *Config) SocketPath(dir string) (string, error) {
+	p := c.AdminSocket
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	if len(p) > maxSocketPath {
+		return "", fmt.Errorf("config: the admin socket path is %d characters, over the system limit of %d. Set admin_socket to a shorter absolute path", len(p), maxSocketPath)
+	}
+	return p, nil
+}
+
+func decode(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("text after the end of the JSON")
+	}
+	return nil
+}
+
+// checkPrivate refuses a path that other users can read.
+func checkPrivate(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("config: %s has mode %04o. Only its owner may have access: run chmod go-rwx on it", path, perm)
+	}
+	return nil
+}
+
+// Load reads and checks both files.
+func Load(dir string) (*Config, *Secrets, error) {
+	c, err := LoadConfig(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := LoadSecrets(dir)
+	return c, s, err
+}
+
+// LoadConfig reads and checks hub.json.
+func LoadConfig(dir string) (*Config, error) {
+	if err := checkPrivate(dir); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, HubFile))
+	if err != nil {
+		return nil, err
+	}
+	c := Defaults("")
+	if err := decode(data, c); err != nil {
+		return nil, fmt.Errorf("config: %s: %w", HubFile, err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %s: %w", HubFile, err)
+	}
+	return c, nil
+}
+
+// LoadSecrets reads secrets.json. A missing file is an empty set.
+func LoadSecrets(dir string) (*Secrets, error) {
+	s := &Secrets{Storage: map[string]StorageKey{}}
+	path := filepath.Join(dir, SecretsFile)
+	if err := checkPrivate(path); errors.Is(err, fs.ErrNotExist) {
+		return s, nil
+	} else if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := decode(data, s); err != nil {
+		// The decoder's message can quote the file, so it is not passed on.
+		return nil, fmt.Errorf("config: %s does not parse", SecretsFile)
+	}
+	if s.Storage == nil {
+		s.Storage = map[string]StorageKey{}
+	}
+	return s, nil
+}
+
+// SaveConfig writes hub.json.
+func SaveConfig(dir string, c *Config) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	return save(dir, HubFile, c)
+}
+
+// SaveSecrets writes secrets.json.
+func SaveSecrets(dir string, s *Secrets) error { return save(dir, SecretsFile, s) }
+
+// save replaces a file in one step, with owner-only access throughout.
+func save(dir, name string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := checkPrivate(dir); err != nil {
+		return err
+	}
+	// CreateTemp makes the file with mode 0600.
+	f, err := os.CreateTemp(dir, "."+name+".*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(dir, name))
+}
