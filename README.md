@@ -12,12 +12,13 @@ Early. The notebook works end to end against every storage adapter:
 - A curator endpoint with five more: `curate_page`, `move`, `set_project_state`, `history` and `restore`.
 - Bearer-token credentials in three tiers, with grants on a space, a folder or a file.
 - An audit chain per space, a content copy of every accepted write, and a start-up reconcile.
+- `hubctl`, which sets up an instance and administers it.
 
-OAuth sign-in, the `hubctl` setup tool, alert delivery and releases are not built yet.
+OAuth sign-in, alert delivery and releases are not built yet. `hubctl` provisions Cloudflare R2 only so far.
 
 ## Try it
 
-You need Go 1.25 or later.
+You need Go 1.26 or later.
 
 ```
 go run ./cmd/hub -dev
@@ -25,13 +26,33 @@ go run ./cmd/hub -dev
 
 Development mode keeps everything in memory. It creates a space named `dev`, enrols one writer, and prints that writer's bearer token once. Point an MCP client at `http://127.0.0.1:8787/mcp` with the header `Authorization: Bearer <token>`.
 
+## Set up an instance
+
+An instance is one running hub with its own storage, credentials and log. These commands bring one up on Cloudflare R2. Add `--dry-run` to any of them to see its plan first.
+
+```
+go build -o hub ./cmd/hub
+go build -o hubctl ./cmd/hubctl
+./hubctl init --instance demo --adapter r2 --account-id <account-id> --space home
+./hubctl provision
+./hubctl check-store
+./hubctl install --binary ./hub --start
+./hubctl enrol --alias my-agent --tier writer --grant write:home
+```
+
+`provision` reads an admin token from `CLOUDFLARE_API_TOKEN`, or from standard input with `--admin-token-stdin`. The token needs the permissions Workers R2 Storage Write and Account API Tokens Write. It is used once and never saved. The hub itself runs on one key per bucket, which can reach objects in that bucket and nothing else.
+
+To create the buckets with Terraform, run `hubctl provision --terraform`, then load each key with `hubctl storage-key`.
+
+`hubctl help` lists every command and the exit codes. The admin commands reach the running hub over a Unix socket in the config directory, which only its owner can open.
+
 ## Develop
 
 ```
 scripts/ci.sh
 ```
 
-The script checks formatting, runs `go vet`, runs the tests with the race detector, and builds the binaries.
+The script checks formatting, runs `go vet` and `staticcheck`, scans every commit for secrets with `gitleaks`, runs the tests with the race detector, and builds the binaries. The first run downloads the two tools.
 
 ## Storage adapters
 
@@ -52,6 +73,7 @@ Each adapter's test reads its target from environment variables and skips when t
 | Path | Holds |
 | --- | --- |
 | `cmd/hub` | The server binary |
+| `cmd/hubctl` | The setup and admin tool |
 | `internal/server` | The MCP server, the HTTP front and the tools |
 | `internal/identity` | Enrolment, authentication, authorisation and revocation |
 | `internal/notebook` | Documents, write rules, projects, content copies and restore |
@@ -60,6 +82,12 @@ Each adapter's test reads its target from environment variables and skips when t
 | `internal/session` | Work sessions |
 | `internal/storage` | The storage contract and its adapters |
 | `internal/alert` | Alert delivery |
+| `internal/config` | The config directory: `hub.json` and `secrets.json` |
+| `internal/stores` | Opens the containers a config names |
+| `internal/provision` | Creates containers, locks and keys |
+| `internal/admin` | The admin commands a running hub answers |
+| `internal/ctl` | The `hubctl` command line |
+| `internal/install` | Puts a hub binary and its unit in place |
 
 ## Licence
 
