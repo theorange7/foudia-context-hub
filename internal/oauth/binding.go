@@ -185,18 +185,25 @@ func (s *Server) Authenticate(token, endpoint string) (identity.Caller, error) {
 	case i < 0:
 		return identity.Caller{}, identity.ErrUnauthenticated
 	case b.Endpoint != endpoint:
-		return identity.Caller{}, ErrWrongEndpoint
+		return s.whose(b), ErrWrongEndpoint
 	case b.Ended != "":
-		return identity.Caller{}, identity.ErrRevoked
+		return s.whose(b), identity.ErrRevoked
 	case !s.opts.Now().Before(b.Access[i].Expires):
-		return identity.Caller{}, identity.ErrExpired
+		return s.whose(b), identity.ErrExpired
 	}
 	caller, err := s.opts.Credentials.SignInCaller(b.Credential)
 	if err != nil {
-		return identity.Caller{}, err
+		return caller, err
 	}
 	caller.Expires = b.Access[i].Expires
 	return caller, nil
+}
+
+// whose names the credential behind a token that no longer works, for the
+// alert. Authenticate returns it beside the error.
+func (s *Server) whose(b *binding) identity.Caller {
+	c, _ := s.opts.Credentials.SignInCaller(b.Credential)
+	return c
 }
 
 // load reads the bindings and clients an earlier hub stored, and deletes

@@ -262,7 +262,7 @@ func (h *Hub) checkIn(ctx context.Context, c *call, in CheckInInput) (CheckInOut
 
 	s, err := h.sessions.Open(ctx, c.caller.CredentialID, c.caller.Alias, in.Space, in.Project, intent, in.Label)
 	if err != nil {
-		h.storageFailed(ctx, "instance", err)
+		h.StorageFailed(ctx, "instance", err)
 		return out, c.refuse("error", "storage failure: try again")
 	}
 	c.session = s.Handle
@@ -324,7 +324,7 @@ func (h *Hub) checkpoint(ctx context.Context, c *call, in CheckpointInput) (Writ
 	out := c.accepted(ctx, res, text)
 	if !res.Duplicate {
 		if err := h.sessions.AddCheckpoint(ctx, s.Handle, c.caller.CredentialID, text, res.Path); err != nil {
-			h.storageFailed(ctx, "instance", err)
+			h.StorageFailed(ctx, "instance", err)
 		}
 	}
 	return out, nil
@@ -433,7 +433,7 @@ func (h *Hub) sessionView(ctx context.Context, c *call, in SessionsInput) (Sessi
 	}
 	all, err := h.sessions.Since(ctx, since)
 	if err != nil {
-		h.storageFailed(ctx, "instance", err)
+		h.StorageFailed(ctx, "instance", err)
 		return SessionsOutput{}, c.refuse("error", "storage failure: try again")
 	}
 	out := SessionsOutput{Sessions: []SessionView{}, Reminder: c.noteRead(ctx, in.Session, "")}

@@ -51,7 +51,7 @@ func (h *Hub) SetPaused(ctx context.Context, paused bool) error {
 	}
 	data, _ := json.Marshal(pausedState{Paused: paused, Since: h.opts.Now().UTC()})
 	if _, err := h.opts.Instance.Write(ctx, pausedKey, data, storage.Always()); err != nil {
-		h.storageFailed(ctx, "instance", err)
+		h.StorageFailed(ctx, "instance", err)
 		return fmt.Errorf("server: save paused state: %w", err)
 	}
 	h.paused.Store(paused)
@@ -91,7 +91,7 @@ func (h *Hub) RecordEvent(ctx context.Context, event, credentialID, alias, detai
 		Time: h.opts.Now().UTC(), Credential: credentialID, Alias: alias, Event: event, Detail: detail, Outcome: outcome,
 	})
 	if err != nil {
-		h.storageFailed(ctx, "instance", err)
+		h.StorageFailed(ctx, "instance", err)
 	}
 	return err
 }

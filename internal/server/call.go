@@ -82,21 +82,28 @@ func addTool[In, Out any](h *Hub, srv *mcp.Server, endpoint string, tool *mcp.To
 				NewFP:      c.newFP,
 				Outcome:    c.outcome,
 			}); aerr != nil {
-				h.storageFailed(ctx, container, aerr)
+				h.StorageFailed(ctx, container, aerr)
 				if err == nil {
 					// An unrecorded call must not succeed.
 					err, c.outcome = errors.New("storage failure: the call was not recorded, try again"), "error"
 				}
 			}
 		}
+		h.noteDenial(ctx, c)
+		id, protocol := newRequestID(), ""
+		if t, ok := req.Extra.TokenInfo.Extra[extraTrace].(*trace); ok {
+			t.set(func(t *trace) { t.calls++ })
+			id, protocol = t.id, t.protocol
+		}
 		h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "request",
-			slog.String("request_id", newRequestID()),
+			slog.String("request_id", id),
 			slog.String("alias", caller.Alias),
 			slog.String("endpoint", endpoint),
 			slog.String("tool", c.tool),
 			slog.String("space", c.space),
 			slog.String("outcome", c.outcome),
 			slog.Int64("latency_ms", h.opts.Now().Sub(c.start).Milliseconds()),
+			slog.String("protocol", protocol),
 		)
 		if err != nil {
 			return nil, zero, err
@@ -218,7 +225,7 @@ func (c *call) failed(ctx context.Context, err error) error {
 	case errors.Is(err, notebook.ErrInvalid):
 		return c.refuse("invalid", "%s", strings.TrimPrefix(err.Error(), notebook.ErrInvalid.Error()+": "))
 	}
-	c.h.storageFailed(ctx, c.space, err)
+	c.h.StorageFailed(ctx, c.space, err)
 	return c.refuse("error", "storage failure: try again")
 }
 

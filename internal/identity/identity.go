@@ -128,7 +128,8 @@ type Service interface {
 	// Enrol creates a credential and returns its bearer token. The token is
 	// shown once and stored hashed. A sign-in credential has none.
 	Enrol(ctx context.Context, req EnrolRequest) (Credential, string, error)
-	// Authenticate resolves a bearer token to a caller.
+	// Authenticate resolves a bearer token to a caller. Beside ErrRevoked and
+	// ErrExpired it names the caller, for the record and the alert only.
 	Authenticate(ctx context.Context, token string) (Caller, error)
 	// Authorise checks tier and scope for one call. Path is relative to the
 	// space, and empty for the space itself.

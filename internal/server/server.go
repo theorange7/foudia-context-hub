@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/theorange7/foudia-context-hub/internal/alert"
 	"github.com/theorange7/foudia-context-hub/internal/audit"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/limit"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
 	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/session"
@@ -61,7 +63,9 @@ type Options struct {
 	// through and raises an alert.
 	FlagWords []string
 
-	Alerts      alert.Notifier
+	Alerts alert.Notifier
+	// Limits left at zero take their defaults.
+	Limits      Limits
 	Logger      *slog.Logger
 	Now         func() time.Time
 	IdleTimeout time.Duration
@@ -98,7 +102,31 @@ type Hub struct {
 	curator    *mcp.Server
 	paused     atomic.Bool
 	signIn     *oauth.Server
+
+	perCaller, spike, denials, refusals, allRefusals *limit.Limiter
+
+	uncounted sync.Mutex
+	skipped   map[string]int // refusals by outcome that got no record
 }
+
+// Limits are counts per minute, except DenialBurst.
+type Limits struct {
+	// PerCredential is how many requests one credential may make.
+	PerCredential int
+	// PerAddress is how many requests one address may make at the sign-in
+	// endpoints, and how many of its refusals get their own audit record.
+	PerAddress int
+	// RateSpike raises an alert when all requests together pass it.
+	RateSpike int
+	// DenialBurst raises an alert when one credential is denied this often
+	// within ten minutes.
+	DenialBurst int
+}
+
+// DefaultLimits suit a handful of agents.
+var DefaultLimits = Limits{PerCredential: 300, PerAddress: 60, RateSpike: 600, DenialBurst: 10}
+
+const denialWindow = 10 * time.Minute
 
 // New builds a hub and opens its audit chains.
 func New(ctx context.Context, opts Options) (*Hub, error) {
@@ -114,7 +142,24 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 	if opts.IdleTimeout == 0 {
 		opts.IdleTimeout = 30 * time.Minute
 	}
-	h := &Hub{opts: opts, spaces: make(map[string]*notebook.Space)}
+	d := DefaultLimits
+	for v, def := range map[*int]int{
+		&opts.Limits.PerCredential: d.PerCredential, &opts.Limits.PerAddress: d.PerAddress,
+		&opts.Limits.RateSpike: d.RateSpike, &opts.Limits.DenialBurst: d.DenialBurst,
+	} {
+		if *v <= 0 {
+			*v = def
+		}
+	}
+	h := &Hub{
+		opts: opts, spaces: make(map[string]*notebook.Space),
+		perCaller: limit.New(opts.Limits.PerCredential, time.Minute, opts.Now),
+		spike:     limit.New(opts.Limits.RateSpike, time.Minute, opts.Now),
+		// The limiter reports the first one past its limit.
+		denials:     limit.New(opts.Limits.DenialBurst-1, denialWindow, opts.Now),
+		refusals:    limit.New(opts.Limits.PerAddress, time.Minute, opts.Now),
+		allRefusals: limit.New(5*opts.Limits.PerAddress, time.Minute, opts.Now),
+	}
 	if opts.PublicURL != "" {
 		u, err := url.Parse(opts.PublicURL)
 		if err != nil || u.Host == "" {
@@ -155,6 +200,8 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 			Clients: in.Clients, AllowRegistration: in.AllowRegistration,
 			AccessTTL: in.AccessTTL, RefreshTTL: in.RefreshTTL, CuratorTTL: in.CuratorTTL,
 			Record: h.recordSignIn, Address: h.clientAddress, Logger: opts.Logger, Now: opts.Now, HTTP: in.HTTP,
+			PerMinute: opts.Limits.PerAddress,
+			Failed:    func(ctx context.Context, err error) { h.StorageFailed(ctx, "instance", err) },
 		})
 		if err != nil {
 			return nil, err
@@ -164,14 +211,44 @@ func New(ctx context.Context, opts Options) (*Hub, error) {
 	impl := &mcp.Implementation{Name: "context-hub", Version: opts.Version}
 	h.agent = mcp.NewServer(impl, &mcp.ServerOptions{Instructions: Instructions})
 	h.curator = mcp.NewServer(impl, &mcp.ServerOptions{Instructions: Instructions})
+	h.agent.AddReceivingMiddleware(h.noteMethod)
+	h.curator.AddReceivingMiddleware(h.noteMethod)
 	h.addAgentTools(h.agent)
 	h.addAgentTools(h.curator)
 	h.addCuratorTools(h.curator)
 	return h, nil
 }
 
-// Run closes idle sessions until ctx ends.
-func (h *Hub) Run(ctx context.Context) { h.sessions.Run(ctx) }
+// Run does the hub's timed work until ctx ends: it closes idle sessions and
+// records the refusals that were only counted.
+func (h *Hub) Run(ctx context.Context) {
+	go func() {
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				h.recordSkipped(ctx)
+			}
+		}
+	}()
+	h.sessions.Run(ctx)
+}
+
+// Close records what Run has not come round to. Call it after the last
+// request, and before the lease is given up.
+func (h *Hub) Close(ctx context.Context) { h.recordSkipped(ctx) }
+
+func perMinute(n int) string { return fmt.Sprintf("over %d a minute", n) }
+
+func plural(n int, what string) string {
+	if n != 1 {
+		what += "s"
+	}
+	return fmt.Sprintf("%d %s", n, what)
+}
 
 func (h *Hub) advertised(path string) string {
 	return strings.TrimSuffix(h.opts.PublicURL, "/") + path
@@ -185,7 +262,7 @@ func (h *Hub) Handler() http.Handler {
 	if h.signIn != nil {
 		h.signIn.Mount(mux)
 	}
-	return h.hostCheck(mux)
+	return h.observe(h.hostCheck(mux))
 }
 
 func (h *Hub) mount(mux *http.ServeMux, path string, srv *mcp.Server) {
@@ -204,7 +281,7 @@ func (h *Hub) mount(mux *http.ServeMux, path string, srv *mcp.Server) {
 		// control, and it applies on the next request.
 		AllowMissingExpiration: true,
 	})
-	mux.Handle(path, h.observeRefusals(bearer(streamable)))
+	mux.Handle(path, h.observeRefusals(bearer(h.limitCaller(streamable))))
 	resource := &oauthex.ProtectedResourceMetadata{
 		Resource:               h.advertised(path),
 		BearerMethodsSupported: []string{"header"},
@@ -242,14 +319,11 @@ func (h *Hub) hostAllowed(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-type ctxKey int
-
-const refusalKey ctxKey = iota
-
 const (
 	extraCaller  = "hub.caller"
 	extraAddress = "hub.address"
 	extraClient  = "hub.client"
+	extraTrace   = "hub.trace"
 )
 
 // verifyToken is the SDK's token verifier. It resolves a bearer token to a
@@ -267,31 +341,32 @@ func (h *Hub) verifyToken(ctx context.Context, token string, r *http.Request) (*
 	} else {
 		caller, err = h.opts.Identity.Authenticate(ctx, token)
 	}
+	t := traceOf(ctx)
 	if err != nil {
-		if reason, ok := ctx.Value(refusalKey).(*string); ok {
-			*reason = "unknown"
+		t.set(func(t *trace) {
+			// The token was genuine once, so the owner hears whose it was.
+			t.reason, t.known, t.alias = "unknown", caller, caller.Alias
 			switch {
 			case errors.Is(err, identity.ErrRevoked):
-				*reason = "revoked"
+				t.reason = "revoked"
 			case errors.Is(err, identity.ErrExpired):
-				*reason = "expired"
+				t.reason = "expired"
 			case errors.Is(err, oauth.ErrWrongEndpoint):
-				*reason = "wrong_endpoint"
+				t.reason = "wrong_endpoint"
 			}
-		}
+		})
 		return nil, fmt.Errorf("%w: %v", auth.ErrInvalidToken, err)
 	}
 	// The curator connects at its own endpoint path, and nobody else does.
 	if (caller.Tier == identity.Curator) != (r.URL.Path == CuratorPath) {
-		if reason, ok := ctx.Value(refusalKey).(*string); ok {
-			*reason = "wrong_endpoint"
-		}
+		t.set(func(t *trace) { t.reason, t.known, t.alias = "wrong_endpoint", caller, caller.Alias })
 		return nil, fmt.Errorf("%w: wrong endpoint for this credential", auth.ErrInvalidToken)
 	}
+	t.set(func(t *trace) { t.alias = caller.Alias })
 	return &auth.TokenInfo{
 		Expiration: caller.Expires,
 		UserID:     caller.CredentialID,
-		Extra:      map[string]any{extraCaller: caller, extraAddress: h.clientAddress(r), extraClient: clientName(r)},
+		Extra:      map[string]any{extraCaller: caller, extraAddress: h.clientAddress(r), extraClient: clientName(r), extraTrace: t},
 	}, nil
 }
 
@@ -341,43 +416,41 @@ func (w *statusWriter) Flush() {
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// observeRefusals logs, audits and alerts on a request that the bearer
-// check turned away.
+// observeRefusals audits and alerts on a request that the bearer check
+// turned away. The answer stays a 401 in a flood too, because a client with
+// a token that ran out needs one to know it should refresh.
 func (h *Hub) observeRefusals(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := h.opts.Now()
-		reason := "missing"
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(sw, r.WithContext(context.WithValue(r.Context(), refusalKey, &reason)))
+		next.ServeHTTP(sw, r)
 		if sw.status != http.StatusUnauthorized {
 			return
 		}
 		ctx := context.WithoutCancel(r.Context())
+		t := traceOf(ctx)
+		t.set(func(t *trace) {
+			if t.reason == "" {
+				t.reason = "missing"
+			}
+		})
 		address := h.clientAddress(r)
-		if _, err := h.instance.Append(ctx, audit.Record{
-			Time:    start.UTC(),
-			Event:   "request_refused",
-			Path:    r.URL.Path,
-			Outcome: "unauthenticated",
-		}); err != nil {
-			h.storageFailed(ctx, "instance", err)
-		}
+		h.record(ctx, h.storeRefusal(address), audit.Record{
+			Time: t.start.UTC(), Credential: t.known.CredentialID, Alias: t.known.Alias,
+			Event: "request_refused", Path: r.URL.Path, Outcome: "unauthenticated",
+		})
 		// A client learns from a 401 that it is time to refresh, so a token
 		// that ran out is on record and is no cause for alarm.
-		if reason != "expired" {
-			h.opts.Alerts.Notify(ctx, alert.Alert{
-				Kind:   alert.BadCredential,
-				Time:   start.UTC(),
-				Detail: map[string]string{"reason": reason, "address": address, "endpoint": r.URL.Path},
-			})
+		if t.reason == "expired" {
+			return
 		}
-		h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "request",
-			slog.String("request_id", newRequestID()),
-			slog.String("endpoint", r.URL.Path),
-			slog.String("outcome", "unauthenticated"),
-			slog.String("reason", reason),
-			slog.Int64("latency_ms", h.opts.Now().Sub(start).Milliseconds()),
-		)
+		detail := map[string]string{"reason": t.reason, "endpoint": r.URL.Path}
+		if t.known.Alias != "" {
+			// Where an enrolled agent runs is for hubctl alone.
+			detail["alias"] = t.known.Alias
+		} else {
+			detail["address"] = address
+		}
+		h.opts.Alerts.Notify(ctx, alert.Alert{Kind: alert.BadCredential, Time: t.start.UTC(), Detail: detail})
 	})
 }
 
@@ -402,7 +475,7 @@ func (h *Hub) recordSignIn(ctx context.Context, e oauth.Event) error {
 		Time: now, Credential: e.Credential, Alias: e.Alias, Event: e.Kind, Detail: detail, Outcome: outcome,
 	})
 	if err != nil {
-		h.storageFailed(ctx, "instance", err)
+		h.StorageFailed(ctx, "instance", err)
 	}
 	h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, e.Kind, slog.String("alias", e.Alias), slog.String("client", e.Client), slog.String("outcome", outcome))
 	if kind != "" {
@@ -413,10 +486,16 @@ func (h *Hub) recordSignIn(ctx context.Context, e oauth.Event) error {
 	return err
 }
 
-func (h *Hub) storageFailed(ctx context.Context, container string, err error) {
+// StorageFailed logs a failed storage call and tells the owner. A chain that
+// another writer touched is the graver alert.
+func (h *Hub) StorageFailed(ctx context.Context, container string, err error) {
 	h.opts.Logger.LogAttrs(ctx, slog.LevelError, "storage_failure", slog.String("container", container), slog.String("error", err.Error()))
+	kind := alert.StorageFailure
+	if errors.Is(err, audit.ErrBroken) {
+		kind = alert.ChainBreak
+	}
 	h.opts.Alerts.Notify(ctx, alert.Alert{
-		Kind:   alert.StorageFailure,
+		Kind:   kind,
 		Time:   h.opts.Now().UTC(),
 		Detail: map[string]string{"container": container},
 	})

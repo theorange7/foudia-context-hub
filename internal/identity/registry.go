@@ -284,10 +284,10 @@ func (r *Registry) Authenticate(_ context.Context, token string) (Caller, error)
 		return Caller{}, ErrUnauthenticated
 	}
 	if c.Revoked {
-		return Caller{}, ErrRevoked
+		return Caller{CredentialID: c.ID, Alias: c.Alias}, ErrRevoked
 	}
 	if !c.Expires.IsZero() && !r.now().Before(c.Expires) {
-		return Caller{}, ErrExpired
+		return Caller{CredentialID: c.ID, Alias: c.Alias}, ErrExpired
 	}
 	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier, Expires: c.Expires}, nil
 }
@@ -301,7 +301,9 @@ func (r *Registry) SignInCaller(credentialID string) (Caller, error) {
 	case !ok || !c.SignIn:
 		return Caller{}, ErrUnauthenticated
 	case c.Revoked:
-		return Caller{}, ErrRevoked
+		// The caller is named beside the error, so an alert can say whose
+		// credential it was.
+		return Caller{CredentialID: c.ID, Alias: c.Alias}, ErrRevoked
 	}
 	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier}, nil
 }
