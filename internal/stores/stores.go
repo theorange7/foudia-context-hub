@@ -24,7 +24,7 @@ type Set struct {
 
 // Verified lists the adapters whose conformance suite has passed against
 // the live service. The README's table says the same.
-var Verified = map[string]bool{}
+var Verified = map[string]bool{"r2": true}
 
 // Open opens every container. Each uses its own credential.
 func Open(ctx context.Context, c *config.Config, s *config.Secrets) (*Set, error) {

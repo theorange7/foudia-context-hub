@@ -62,7 +62,7 @@ One conformance suite runs against every adapter. An adapter is verified once th
 | --- | --- | --- |
 | `memory` | In memory, for tests | Passes |
 | `s3` | Amazon S3 | Unverified. Passes against SeaweedFS |
-| `s3` with an endpoint | Cloudflare R2 | Unverified |
+| `s3` with an endpoint | Cloudflare R2 | Verified in December 2026. The suite covers storage, not bucket locks |
 | `gcs` | Google Cloud Storage | Unverified. Passes against fake-gcs-server |
 | `azure` | Azure Blob Storage | Unverified. Passes against Azurite |
 
