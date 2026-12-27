@@ -18,11 +18,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
-	"github.com/theorange7/context-hub/internal/alert"
-	"github.com/theorange7/context-hub/internal/audit"
-	"github.com/theorange7/context-hub/internal/identity"
-	"github.com/theorange7/context-hub/internal/session"
-	"github.com/theorange7/context-hub/internal/storage"
+	"github.com/theorange7/foudia-context-hub/internal/alert"
+	"github.com/theorange7/foudia-context-hub/internal/audit"
+	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/session"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 // AgentPath is the endpoint path for readers and writers.

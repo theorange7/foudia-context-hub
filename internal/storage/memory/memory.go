@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/theorange7/context-hub/internal/storage"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 type entry struct {

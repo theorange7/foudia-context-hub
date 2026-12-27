@@ -16,11 +16,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/theorange7/context-hub/internal/alert"
-	"github.com/theorange7/context-hub/internal/identity"
-	"github.com/theorange7/context-hub/internal/server"
-	"github.com/theorange7/context-hub/internal/storage"
-	"github.com/theorange7/context-hub/internal/storage/memory"
+	"github.com/theorange7/foudia-context-hub/internal/alert"
+	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/server"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
+	"github.com/theorange7/foudia-context-hub/internal/storage/memory"
 )
 
 // version and commit are set by the release script.

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/theorange7/context-hub/internal/storage/memory"
+	"github.com/theorange7/foudia-context-hub/internal/storage/memory"
 )
 
 func TestResolveMostSpecificGrantWins(t *testing.T) {

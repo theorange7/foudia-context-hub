@@ -9,9 +9,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/theorange7/context-hub/internal/audit"
-	"github.com/theorange7/context-hub/internal/identity"
-	"github.com/theorange7/context-hub/internal/storage"
+	"github.com/theorange7/foudia-context-hub/internal/audit"
+	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)

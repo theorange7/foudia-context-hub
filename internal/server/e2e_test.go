@@ -13,12 +13,12 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/theorange7/context-hub/internal/alert"
-	"github.com/theorange7/context-hub/internal/audit"
-	"github.com/theorange7/context-hub/internal/identity"
-	"github.com/theorange7/context-hub/internal/server"
-	"github.com/theorange7/context-hub/internal/storage"
-	"github.com/theorange7/context-hub/internal/storage/memory"
+	"github.com/theorange7/foudia-context-hub/internal/alert"
+	"github.com/theorange7/foudia-context-hub/internal/audit"
+	"github.com/theorange7/foudia-context-hub/internal/identity"
+	"github.com/theorange7/foudia-context-hub/internal/server"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
+	"github.com/theorange7/foudia-context-hub/internal/storage/memory"
 )
 
 // Synthetic registry values. No test may see them in an MCP response.

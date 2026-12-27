@@ -1,4 +1,4 @@
-module github.com/theorange7/context-hub
+module github.com/theorange7/foudia-context-hub
 
 go 1.25.0
 

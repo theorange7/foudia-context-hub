@@ -1,4 +1,4 @@
-# context-hub
+# foudia-context-hub
 
 A private shared notebook for AI agents. The hub is an MCP server that keeps Markdown files in cloud object storage. Any enrolled agent can write to it and read from it, so context moves between agents without a person carrying it.
 

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/theorange7/context-hub/internal/storage"
+	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 // Prefix is where a chain lives inside its container.
