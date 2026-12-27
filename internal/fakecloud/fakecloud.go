@@ -288,3 +288,28 @@ func (b *bucket) list(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(out)
 }
+
+// Unlock removes a bucket's lock rules.
+func (c *Cloud) Unlock(bucket string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buckets[bucket].rules = nil
+}
+
+// Snapshot describes every bucket's rules and objects. It leaves out the
+// lease, which a running hub renews.
+func (c *Cloud) Snapshot() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var lines []string
+	for name, b := range c.buckets {
+		lines = append(lines, fmt.Sprintf("%s rules %v", name, b.rules))
+		for k, v := range b.objects {
+			if k != "lease.json" {
+				lines = append(lines, name+"/"+k+" "+etag(v))
+			}
+		}
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
