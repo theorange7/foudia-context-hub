@@ -26,6 +26,9 @@ var aliasPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 type Registry struct {
 	store storage.Store
 	now   func() time.Time
+	// CuratorTTL is how long a curator credential lasts. The default is
+	// one hour.
+	CuratorTTL time.Duration
 
 	mu          sync.RWMutex
 	credentials map[string]*Credential
@@ -101,6 +104,13 @@ func (r *Registry) Enrol(ctx context.Context, req EnrolRequest) (Credential, str
 		TokenHash: hashToken(token),
 		Issued:    r.now().UTC(),
 	}
+	if req.Tier == Curator {
+		ttl := r.CuratorTTL
+		if ttl <= 0 {
+			ttl = time.Hour
+		}
+		cred.Expires = cred.Issued.Add(ttl)
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -145,7 +155,10 @@ func (r *Registry) Authenticate(_ context.Context, token string) (Caller, error)
 	if c.Revoked {
 		return Caller{}, ErrRevoked
 	}
-	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier}, nil
+	if !c.Expires.IsZero() && !r.now().Before(c.Expires) {
+		return Caller{}, ErrExpired
+	}
+	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier, Expires: c.Expires}, nil
 }
 
 // Authorise checks the caller's tier and grants as they stand now, so a
@@ -156,6 +169,9 @@ func (r *Registry) Authorise(_ context.Context, caller Caller, space, path strin
 	c, ok := r.credentials[caller.CredentialID]
 	if !ok || c.Revoked {
 		return ErrRevoked
+	}
+	if !c.Expires.IsZero() && !r.now().Before(c.Expires) {
+		return ErrExpired
 	}
 	if c.Tier == Curator {
 		return nil
@@ -195,6 +211,30 @@ func (r *Registry) Connections(context.Context) []Connection {
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
+	return out
+}
+
+// GrantsUnder lists live credentials' grants on a path or below it.
+func (r *Registry) GrantsUnder(_ context.Context, space, path string) []GrantHolder {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []GrantHolder
+	for _, c := range r.credentials {
+		if c.Revoked {
+			continue
+		}
+		for _, g := range c.Grants {
+			if g.Space == space && g.Path != "" && (g.Path == path || strings.HasPrefix(g.Path, strings.TrimSuffix(path, "/")+"/")) {
+				out = append(out, GrantHolder{Alias: c.Alias, Grant: g})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Alias != out[j].Alias {
+			return out[i].Alias < out[j].Alias
+		}
+		return out[i].Grant.Path < out[j].Grant.Path
+	})
 	return out
 }
 

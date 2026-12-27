@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/storage/memory"
 )
@@ -117,5 +118,27 @@ func TestRevokeAppliesToTheNextRequestOnly(t *testing.T) {
 	}
 	if _, err := r.Authenticate(ctx, "hub_nope_nope"); !errors.Is(err, ErrUnauthenticated) {
 		t.Errorf("unknown token: err = %v, want ErrUnauthenticated", err)
+	}
+}
+
+func TestCuratorSignInExpiresAfterOneHour(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
+	r := NewRegistry(memory.New("instance"), func() time.Time { return clock })
+	_, token, err := r.Enrol(ctx, EnrolRequest{Alias: "curator-one", Tier: Curator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(59 * time.Minute)
+	caller, err := r.Authenticate(ctx, token)
+	if err != nil {
+		t.Fatalf("at 59 minutes: %v", err)
+	}
+	clock = clock.Add(time.Minute)
+	if _, err := r.Authenticate(ctx, token); !errors.Is(err, ErrExpired) {
+		t.Errorf("at one hour: err = %v, want ErrExpired", err)
+	}
+	if err := r.Authorise(ctx, caller, "home", "", Read); !errors.Is(err, ErrExpired) {
+		t.Errorf("a call on an expired sign-in: err = %v, want ErrExpired", err)
 	}
 }

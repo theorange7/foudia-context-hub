@@ -59,7 +59,10 @@ type Credential struct {
 	Client    string    `json:"client,omitempty"`
 	TokenHash string    `json:"token_hash,omitempty"`
 	Issued    time.Time `json:"issued"`
-	Revoked   bool      `json:"revoked"`
+	// Expires is when the credential stops working. Zero means it does not
+	// expire. A curator credential always has an expiry.
+	Expires time.Time `json:"expires,omitzero"`
+	Revoked bool      `json:"revoked"`
 }
 
 // Caller is what the rest of the hub knows about an authenticated request.
@@ -68,6 +71,14 @@ type Caller struct {
 	CredentialID string
 	Alias        string
 	Tier         Tier
+	// Expires is when the credential stops working, or zero.
+	Expires time.Time
+}
+
+// GrantHolder names a grant and the alias that holds it.
+type GrantHolder struct {
+	Alias string
+	Grant Grant
 }
 
 // Connection is an observed fact about a credential's use.
@@ -96,6 +107,8 @@ var (
 	ErrUnauthenticated = errors.New("identity: unauthenticated")
 	// ErrRevoked means the token belongs to a revoked credential.
 	ErrRevoked = errors.New("identity: credential revoked")
+	// ErrExpired means the credential's sign-in has run out.
+	ErrExpired = errors.New("identity: credential expired")
 	// ErrDeniedTier means the caller's tier does not allow the action.
 	ErrDeniedTier = errors.New("identity: denied for tier")
 	// ErrDeniedScope means no grant gives the caller the access it needs.
@@ -118,6 +131,9 @@ type Service interface {
 	Observe(ctx context.Context, c Caller, address, clientName string)
 	// Connections lists what has connected.
 	Connections(ctx context.Context) []Connection
+	// GrantsUnder lists the grants on a path or on anything below it. The
+	// hub reports them when a path moves.
+	GrantsUnder(ctx context.Context, space, path string) []GrantHolder
 	// Revoke disables one credential from its next request on.
 	Revoke(ctx context.Context, credentialID string) error
 }
