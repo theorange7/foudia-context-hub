@@ -20,6 +20,9 @@ var (
 	// ErrPrecondition means a conditional write lost: the key already exists,
 	// or its version token no longer matches.
 	ErrPrecondition = errors.New("storage: precondition failed")
+	// ErrLocked means the store's write-once lock refused an unconditional
+	// write over an existing key.
+	ErrLocked = errors.New("storage: refused by the write-once lock")
 )
 
 // Condition says when a write may land.

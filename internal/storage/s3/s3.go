@@ -131,6 +131,8 @@ func (s *Store) Write(ctx context.Context, key string, data []byte, cond storage
 		}
 		status, code := statusOf(err), codeOf(err)
 		switch {
+		case cond.IsAlways() && code == "ObjectLockedByBucketPolicy":
+			return "", storage.ErrLocked
 		case cond.IsAlways():
 		case status == http.StatusPreconditionFailed:
 			return "", storage.ErrPrecondition
