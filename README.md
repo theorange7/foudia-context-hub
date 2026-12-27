@@ -14,7 +14,7 @@ Early. The notebook works end to end against every storage adapter:
 - An audit chain per space, a content copy of every accepted write, and a start-up reconcile.
 - `hubctl`, which sets up an instance and administers it.
 
-OAuth sign-in, alert delivery and releases are not built yet. `hubctl` provisions Cloudflare R2 only so far.
+Alert delivery and releases are not built yet. Browser sign-in is tested against a stand-in for GitHub, and not yet against the live service. `hubctl` provisions Cloudflare R2 only so far.
 
 ## Try it
 
@@ -46,6 +46,27 @@ To create the buckets with Terraform, run `hubctl provision --terraform`, then l
 
 `hubctl help` lists every command and the exit codes. The admin commands reach the running hub over a Unix socket in the config directory, which only its owner can open.
 
+## Let clients sign in
+
+A headless agent uses a bearer token. An interactive client, such as a chat app, can send you through a browser instead. GitHub proves it is you, you pick the credential the client will act as, and the client gets short-lived tokens for it. Sign-in is off until you set it up.
+
+The hub needs a public HTTPS address from a tunnel or a proxy. On GitHub, create an OAuth app with the callback address `https://<your-hub>/oauth/callback`. Your account's number is the `id` field at `https://api.github.com/users/<login>`.
+
+```
+./hubctl sign-in --public-url https://hub.example.org --github-client-id <client-id> --github-user-id <number>
+./hubctl enrol --alias my-chat --tier writer --grant write:home --sign-in
+```
+
+`sign-in` reads the app's client secret from standard input and hides what you type. Restart the hub to apply the change.
+
+| | |
+|---|---|
+| Who can sign in | One GitHub account, matched by its number |
+| Which clients | Those with a client metadata document, and those you add with `--client`. A client can register itself only after `--registration on` |
+| How long it lasts | An access token lasts an hour. The sign-in lasts until 30 days pass without a refresh |
+| The curator | Signs in at `/curator/mcp` only, for one hour, with no refresh |
+| How to end it | `hubctl revoke`. The client's next request is refused |
+
 ## Develop
 
 ```
@@ -76,6 +97,7 @@ Each adapter's test reads its target from environment variables and skips when t
 | `cmd/hubctl` | The setup and admin tool |
 | `internal/server` | The MCP server, the HTTP front and the tools |
 | `internal/identity` | Enrolment, authentication, authorisation and revocation |
+| `internal/oauth` | Browser sign-in: the hub's own authorization server |
 | `internal/notebook` | Documents, write rules, projects, content copies and restore |
 | `internal/audit` | The append-only audit chains |
 | `internal/lease` | The single-writer lease |
