@@ -141,3 +141,39 @@ func Verify(ctx context.Context, store storage.Store) (count uint64, err error) 
 		cursor = page.Next
 	}
 }
+
+// Last returns the sequence number of the newest record, or 0 for an empty
+// chain.
+func (c *Chain) Last() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.next - 1
+}
+
+// Read returns the record with the given sequence number.
+func (c *Chain) Read(ctx context.Context, seq uint64) (Record, error) {
+	obj, err := c.store.Read(ctx, key(seq))
+	if err != nil {
+		return Record{}, fmt.Errorf("audit: read %d: %w", seq, err)
+	}
+	var r Record
+	if err := json.Unmarshal(obj.Data, &r); err != nil {
+		return Record{}, fmt.Errorf("audit: record %d: %w", seq, err)
+	}
+	return r, nil
+}
+
+// Backwards calls fn for each record from the newest to the oldest, and
+// stops when fn returns false.
+func (c *Chain) Backwards(ctx context.Context, fn func(Record) bool) error {
+	for seq := c.Last(); seq >= 1; seq-- {
+		r, err := c.Read(ctx, seq)
+		if err != nil {
+			return err
+		}
+		if !fn(r) {
+			return nil
+		}
+	}
+	return nil
+}
