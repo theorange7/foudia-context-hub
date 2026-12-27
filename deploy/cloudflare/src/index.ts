@@ -28,7 +28,7 @@ async function digest(text: string): Promise<string> {
 	return [...new Uint8Array(sum).slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-type Failures = { count: number; until: number };
+type Failures = { version: string; count: number; until: number };
 
 /** Hub runs the one container that holds the hub. */
 export class Hub extends DurableObject<Env> {
@@ -100,7 +100,8 @@ export class Hub extends DurableObject<Env> {
 		}
 		if (!container.running) {
 			const failed = await this.ctx.storage.get<Failures>("failures");
-			if (failed && failed.until > Date.now()) {
+			// A new version gets its own first try.
+			if (failed?.version === version && failed.until > Date.now()) {
 				return Math.ceil((failed.until - Date.now()) / 1000);
 			}
 			container.start({
@@ -111,7 +112,7 @@ export class Hub extends DurableObject<Env> {
 				labels: { version },
 			});
 			this.wasReady = false;
-			this.watching = this.watch();
+			this.watching = this.watch(version);
 			this.ctx.waitUntil(this.watching);
 		}
 		this.current = true;
@@ -149,21 +150,22 @@ export class Hub extends DurableObject<Env> {
 	}
 
 	/** failed spaces out the starts of a hub that cannot run. */
-	private async failed(): Promise<void> {
+	private async failed(version: string): Promise<void> {
 		const last = await this.ctx.storage.get<Failures>("failures");
-		const count = (last?.count ?? 0) + 1;
+		const count = last?.version === version ? last.count + 1 : 1;
 		const seconds = Math.min(15 * 2 ** (count - 1), 600);
-		await this.ctx.storage.put<Failures>("failures", { count, until: Date.now() + seconds * 1000 });
+		const until = Date.now() + seconds * 1000;
+		await this.ctx.storage.put<Failures>("failures", { version, count, until });
 	}
 
-	private async watch(): Promise<void> {
+	private async watch(version: string): Promise<void> {
 		try {
 			await this.container.monitor();
 			console.log("the hub stopped");
 		} catch (error) {
 			console.error("the hub stopped with an error", error);
 			if (!this.wasReady) {
-				await this.failed();
+				await this.failed(version);
 			}
 		}
 	}

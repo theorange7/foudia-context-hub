@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"os"
+	"path"
 	"strings"
 	"testing"
 
@@ -63,5 +65,23 @@ func TestContainerRefuses(t *testing.T) {
 	})
 	if err == nil || strings.Contains(err.Error(), "made-up") {
 		t.Errorf("bad secrets: %v", err)
+	}
+}
+
+// A host may mount empty directories over these, which would take the socket's
+// directory with them.
+func TestTheImageKeepsTheSocketsDirectory(t *testing.T) {
+	dir := path.Dir(config.ContainerSocket)
+	for _, mounted := range []string{"/run/", "/tmp/", "/dev/", "/var/run/"} {
+		if strings.HasPrefix(dir+"/", mounted) {
+			t.Errorf("the socket is under %s", mounted)
+		}
+	}
+	b, err := os.ReadFile("../../deploy/cloudflare/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), " "+dir+"\n") {
+		t.Errorf("the image does not make %s", dir)
 	}
 }

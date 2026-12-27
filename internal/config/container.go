@@ -17,8 +17,9 @@ const (
 	// ContainerListen reaches past loopback, because the platform's proxy
 	// connects from outside the container. Nothing else can.
 	ContainerListen = "0.0.0.0:8080"
-	// ContainerSocket is the admin socket in a container.
-	ContainerSocket = "/run/context-hub/admin.sock"
+	// ContainerSocket is the admin socket in a container. It is not under
+	// /run, because Cloudflare mounts an empty /run over the image's own.
+	ContainerSocket = "/var/lib/context-hub/admin.sock"
 	// ContainerAddressHeader carries the caller's address from the Worker.
 	ContainerAddressHeader = "Hub-Client-Address"
 )
