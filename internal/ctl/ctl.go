@@ -72,6 +72,7 @@ var commands = map[string]cmd{
 	"init":        {"write a new instance's config directory", (*run).init},
 	"provision":   {"create the containers, their locks and one key for each", (*run).provision},
 	"storage-key": {"load one storage key from standard input", (*run).storageKey},
+	"sign-in":     {"let clients sign in through a browser, with GitHub proving it is you", (*run).signIn},
 	"check-store": {"check the live store against the storage contract", (*run).checkStore},
 	"verify-log":  {"walk the audit chains and report the first break", (*run).verifyLog},
 	"install":     {"install a hub binary and its launchd or systemd unit", (*run).install},

@@ -359,6 +359,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 		"init":        nil, // checked above, before the instance existed
 		"provision":   {},
 		"storage-key": {"--ref", "instance"},
+		"sign-in":     {"--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242"},
 		"check-store": {},
 		"verify-log":  {},
 		"install":     {"--binary", m.hub, "--root", root, "--unit-dir", units, "--start"},
@@ -471,5 +472,73 @@ func TestStorageKeyTakesNoSecretOnTheCommandLine(t *testing.T) {
 	m.stdin = "not json example-secret"
 	if out := m.ctl(ctl.ExitRefused, "storage-key", "--ref", "space-home"); strings.Contains(out, "example-secret") {
 		t.Error("the error repeats the input")
+	}
+}
+
+func TestSignInSettings(t *testing.T) {
+	m := newMachine(t)
+	m.ctl(ctl.ExitOK, m.init()...)
+	const secret = "made-up-app-secret"
+	m.stdin = secret + "\n"
+	on := []string{"sign-in", "--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242"}
+	m.ctl(ctl.ExitRefused, "sign-in", "--github-client-id", "gh-app")
+	m.ctl(ctl.ExitUsage, "sign-in")
+	m.ctl(ctl.ExitRefused, append(on, "--client", "acme=http://app.example.com/")...)
+	before := m.files()
+	m.stdin = "\n"
+	m.ctl(ctl.ExitRefused, on...)
+	if m.files() != before {
+		t.Error("a refused run changed the config")
+	}
+	m.stdin = secret
+	out := m.ctl(ctl.ExitOK, append(on, "--client", "acme=https://app.example.com/callback", "--registration", "on")...)
+	contains(t, out, "https://hub.example.org/oauth/callback")
+	if strings.Contains(out, secret) {
+		t.Error("the output repeats the secret")
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(m.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	contains(t, read("secrets.json"), secret)
+	contains(t, read("hub.json"), `"gh-app"`, "4242", "https://app.example.com/callback", `"dcr_enabled": true`)
+	if strings.Contains(read("hub.json"), secret) {
+		t.Error("hub.json holds the secret")
+	}
+	// Turning registration off asks for no secret and keeps the one there is.
+	m.stdin = ""
+	m.ctl(ctl.ExitOK, "sign-in", "--registration", "off")
+	contains(t, read("hub.json"), `"dcr_enabled": false`)
+	contains(t, read("secrets.json"), secret)
+	m.ctl(ctl.ExitOK, "sign-in", "--off")
+	if strings.Contains(read("secrets.json"), secret) || strings.Contains(read("hub.json"), "gh-app") {
+		t.Error("--off left the GitHub app behind")
+	}
+}
+
+// The real hub starts with sign-in on and offers what hubctl enrols.
+func TestHubStartsWithSignIn(t *testing.T) {
+	m := newMachine(t)
+	m.buildHub()
+	m.ctl(ctl.ExitOK, m.init()...)
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	m.ctl(ctl.ExitOK, "provision")
+	m.stdin = "made-up-app-secret"
+	m.ctl(ctl.ExitOK, "sign-in", "--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242")
+	m.start()
+	out := m.ctl(ctl.ExitOK, "enrol", "--alias", "scribe", "--tier", "writer", "--grant", "write:home", "--sign-in")
+	contains(t, out, "no bearer token")
+	contains(t, m.ctl(ctl.ExitOK, "credentials"), "sign-in")
+	resp, err := http.Get("http://" + m.addr + "/.well-known/oauth-authorization-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var doc struct{ Issuer string }
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil || doc.Issuer != "https://hub.example.org" {
+		t.Errorf("metadata = %+v, %v", doc, err)
 	}
 }

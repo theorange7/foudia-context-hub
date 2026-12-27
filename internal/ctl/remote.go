@@ -156,11 +156,12 @@ func (r *run) enrol() func(context.Context) error {
 	vendor := r.fs.String("vendor", "", "the agent's vendor. Shown only in hubctl")
 	model := r.fs.String("model", "", "the agent's model. Shown only in hubctl")
 	client := r.fs.String("client", "", "the agent's client. Shown only in hubctl")
+	signIn := r.fs.Bool("sign-in", false, "issue no bearer token. A client binds to the credential when you sign in and pick it")
 	return func(ctx context.Context) error {
 		if err := r.need("alias", "tier"); err != nil {
 			return err
 		}
-		req := admin.Request{DryRun: r.dryRun, Alias: *alias, Tier: *tier, Device: *device, Vendor: *vendor, Model: *model, Client: *client}
+		req := admin.Request{DryRun: r.dryRun, Alias: *alias, Tier: *tier, Device: *device, Vendor: *vendor, Model: *model, Client: *client, SignIn: *signIn}
 		for _, s := range grants {
 			g, err := parseGrant(s)
 			if err != nil {
@@ -181,6 +182,10 @@ func (r *run) enrol() func(context.Context) error {
 			if e.Credential.Expires != nil {
 				fmt.Fprintf(w, "expires: %s\n", when(*e.Credential.Expires))
 			}
+			if e.Token == "" {
+				fmt.Fprintln(w, "no bearer token: connect a client to the endpoint, sign in, and pick this credential")
+				return
+			}
 			fmt.Fprintf(w, "bearer token, shown once:\n%s\n", e.Token)
 		})
 	}
@@ -198,13 +203,17 @@ func (r *run) credentials() func(context.Context) error {
 	return func(ctx context.Context) error {
 		list := []admin.Credential{}
 		return r.view(ctx, "credentials", admin.Request{}, &list, func(w io.Writer) {
-			rows := [][]string{{"ID", "ALIAS", "TIER", "STATE", "DEVICE", "GRANTS"}}
+			rows := [][]string{{"ID", "ALIAS", "TIER", "STATE", "REACHED BY", "DEVICE", "GRANTS"}}
 			for _, c := range list {
 				var gs []string
 				for _, g := range c.Grants {
 					gs = append(gs, grantText(g))
 				}
-				rows = append(rows, []string{c.ID, c.Alias, c.Tier, c.State, dash(c.Device), dash(strings.Join(gs, " "))})
+				by := "token"
+				if c.SignIn {
+					by = "sign-in"
+				}
+				rows = append(rows, []string{c.ID, c.Alias, c.Tier, c.State, by, dash(c.Device), dash(strings.Join(gs, " "))})
 			}
 			table(w, rows...)
 		})

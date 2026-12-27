@@ -24,6 +24,7 @@ import (
 	"github.com/theorange7/foudia-context-hub/internal/config"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/lease"
+	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/server"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 	"github.com/theorange7/foudia-context-hub/internal/storage/memory"
@@ -73,7 +74,7 @@ func run() error {
 		return serve(ctx, stop, c, &stores.Set{
 			Instance: memory.New("instance"),
 			Spaces:   map[string]storage.Store{"dev": memory.New("dev")},
-		}, "")
+		}, &config.Secrets{}, "")
 	case *configDir != "":
 		c, secrets, err := config.Load(*configDir)
 		if err != nil {
@@ -83,13 +84,16 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		return serve(ctx, stop, c, set, *configDir)
+		return serve(ctx, stop, c, set, secrets, *configDir)
 	}
 	return errors.New("name the instance's config directory with -config, or use -dev")
 }
 
 // serve runs the hub until ctx ends. An empty configDir is development mode.
-func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *stores.Set, configDir string) error {
+func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *stores.Set, secrets *config.Secrets, configDir string) error {
+	if c.Auth.SignIn() && secrets.GitHubClientSecret == "" {
+		return errors.New("sign-in is on and secrets.json holds no GitHub client secret. Run hubctl sign-in")
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	alerts := logAlerts{logger}
 
@@ -127,6 +131,7 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		Logger:              logger,
 		IdleTimeout:         time.Duration(c.Sessions.IdleTimeout),
 		ClientAddressHeader: c.ClientAddressHeader,
+		SignIn:              signIn(c, secrets, registry),
 	})
 	if err != nil {
 		return err
@@ -180,7 +185,7 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	logger.Info("started", "instance", c.Instance, "version", version, "listen", c.Listen, "paused", hub.Paused())
+	logger.Info("started", "instance", c.Instance, "version", version, "listen", c.Listen, "paused", hub.Paused(), "sign_in", c.Auth.SignIn())
 	fmt.Fprintf(os.Stderr, "listening on http://%s%s\n", public.Addr(), server.AgentPath)
 	if err := srv.Serve(public); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -188,6 +193,25 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 	// Requests in flight finish before the lease is given up.
 	<-drained
 	return nil
+}
+
+// signIn turns the config's auth section into the server's terms.
+func signIn(c *config.Config, secrets *config.Secrets, registry *identity.Registry) *server.SignIn {
+	if !c.Auth.SignIn() {
+		return nil
+	}
+	in := &server.SignIn{
+		Owner:             &oauth.GitHub{ClientID: c.Auth.GitHubClientID, ClientSecret: secrets.GitHubClientSecret, UserID: c.Auth.GitHubUserID},
+		Credentials:       registry,
+		AllowRegistration: c.Auth.AllowRegistration,
+		AccessTTL:         time.Duration(c.Auth.AccessTTL),
+		RefreshTTL:        time.Duration(c.Auth.RefreshTTL),
+		CuratorTTL:        time.Duration(c.Auth.CuratorTTL),
+	}
+	for _, cl := range c.Auth.Clients {
+		in.Clients = append(in.Clients, oauth.Client{ID: cl.ID, Name: cl.Name, RedirectURIs: cl.RedirectURIs})
+	}
+	return in
 }
 
 func flushConnections(ctx context.Context, r *identity.Registry, logger *slog.Logger) {

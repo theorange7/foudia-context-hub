@@ -107,3 +107,31 @@ func TestSocketPathLimit(t *testing.T) {
 		t.Error("accepted a path over the system limit")
 	}
 }
+
+func TestSignInRules(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(*Config)
+		want   string
+	}{
+		"off":        {func(c *Config) { c.PublicURL, c.Auth.GitHubClientID, c.Auth.GitHubUserID = "", "", 0 }, ""},
+		"on":         {func(*Config) {}, ""},
+		"no user":    {func(c *Config) { c.Auth.GitHubUserID = 0 }, "go together"},
+		"minus user": {func(c *Config) { c.Auth.GitHubUserID = -1 }, "go together"},
+		"no app":     {func(c *Config) { c.Auth.GitHubClientID = "" }, "go together"},
+		"no address": {func(c *Config) { c.PublicURL = "" }, "public_url"},
+		"bad client": {func(c *Config) {
+			c.Auth.Clients = []SignInClient{{ID: "acme", Name: "Acme", RedirectURIs: []string{"http://app.example.com/"}}}
+		}, "https"},
+		"taken ID": {func(c *Config) {
+			c.Auth.Clients = []SignInClient{{ID: "dyn-acme", Name: "Acme", RedirectURIs: []string{"https://app.example.com/"}}}
+		}, "dyn-"},
+	} {
+		c := valid()
+		c.PublicURL, c.Auth.GitHubClientID, c.Auth.GitHubUserID = "https://hub.example.org", "gh-app", 4242
+		tt.change(c)
+		err := c.Validate()
+		if (err == nil) != (tt.want == "") || (err != nil && !strings.Contains(err.Error(), tt.want)) {
+			t.Errorf("%s: %v, want %q", name, err, tt.want)
+		}
+	}
+}

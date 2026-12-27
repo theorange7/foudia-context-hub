@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
+	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
@@ -96,6 +97,37 @@ type Space struct {
 	Lock            *Lock  `json:"lock,omitempty"`
 }
 
+// Auth says who may sign in through a browser, and for how long. Sign-in is
+// off until the GitHub app and the owner's account are both set.
+type Auth struct {
+	GitHubClientID string `json:"github_client_id,omitempty"`
+	// GitHubUserID is the owner's numeric account ID. A login can change
+	// hands, and the ID cannot.
+	GitHubUserID int64 `json:"github_user_id,omitempty"`
+	// Clients are registered by hand. Others name themselves by a metadata
+	// document.
+	Clients []SignInClient `json:"clients,omitempty"`
+	// AllowRegistration lets a client register itself.
+	AllowRegistration bool `json:"dcr_enabled"`
+
+	AccessTTL  Duration `json:"access_ttl"`
+	RefreshTTL Duration `json:"refresh_ttl"`
+	CuratorTTL Duration `json:"curator_ttl"`
+}
+
+// SignInClient is a client the owner registered.
+type SignInClient struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	RedirectURIs []string `json:"redirect_uris"`
+}
+
+// SignIn reports whether browser sign-in is on.
+func (a Auth) SignIn() bool { return a.GitHubClientID != "" }
+
+// Issuer is the public address with no slash at the end.
+func (c *Config) Issuer() string { return strings.TrimRight(c.PublicURL, "/") }
+
 // Config is hub.json.
 type Config struct {
 	Instance  string `json:"instance"`
@@ -109,10 +141,8 @@ type Config struct {
 	ClientAddressHeader string  `json:"client_address_header,omitempty"`
 	Storage             Storage `json:"storage"`
 	Spaces              []Space `json:"spaces"`
-	Auth                struct {
-		CuratorTTL Duration `json:"curator_ttl"`
-	} `json:"auth"`
-	Sessions struct {
+	Auth                Auth    `json:"auth"`
+	Sessions            struct {
 		IdleTimeout Duration `json:"idle_timeout"`
 	} `json:"sessions"`
 	Lease struct {
@@ -136,11 +166,15 @@ type StorageKey struct {
 // Secrets is secrets.json.
 type Secrets struct {
 	Storage map[string]StorageKey `json:"storage"`
+	// GitHubClientSecret belongs to the app that proves the owner.
+	GitHubClientSecret string `json:"github_client_secret,omitempty"`
 }
 
 // Defaults returns a config with every default set.
 func Defaults(instance string) *Config {
 	c := &Config{Instance: instance, Listen: "127.0.0.1:8787", AdminSocket: "admin.sock", Spaces: []Space{}, FlagWords: []string{}}
+	c.Auth.AccessTTL = Duration(time.Hour)
+	c.Auth.RefreshTTL = Duration(30 * 24 * time.Hour)
 	c.Auth.CuratorTTL = Duration(time.Hour)
 	c.Sessions.IdleTimeout = Duration(30 * time.Minute)
 	c.Lease.TTL = Duration(time.Minute)
@@ -149,6 +183,7 @@ func Defaults(instance string) *Config {
 }
 
 var containerPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+var clientIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{2,62}$`)
 var accountPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Validate checks the config on its own, without reaching the store.
@@ -190,8 +225,9 @@ func (c *Config) Validate() error {
 	if c.Storage.ChecksumMode != "" && c.Storage.ChecksumMode != "when_required" {
 		bad("checksum_mode must be empty or when_required")
 	}
-	if c.Auth.CuratorTTL <= 0 || c.Sessions.IdleTimeout <= 0 || c.Lease.Heartbeat <= 0 || c.Lease.TTL < 2*c.Lease.Heartbeat {
-		bad("every duration must be positive, and the lease ttl at least twice its heartbeat")
+	c.Auth.validate(c.PublicURL, bad)
+	if c.Auth.AccessTTL <= 0 || c.Auth.RefreshTTL < c.Auth.AccessTTL || c.Auth.CuratorTTL <= 0 || c.Sessions.IdleTimeout <= 0 || c.Lease.Heartbeat <= 0 || c.Lease.TTL < 2*c.Lease.Heartbeat {
+		bad("every duration must be positive, refresh_ttl at least access_ttl, and the lease ttl at least twice its heartbeat")
 	}
 
 	containers, refs, slugs := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -227,6 +263,30 @@ func (c *Config) Validate() error {
 		ref(what, s.CredentialRef)
 	}
 	return errors.Join(errs...)
+}
+
+func (a Auth) validate(publicURL string, bad func(string, ...any)) {
+	if a.GitHubUserID < 0 || (a.GitHubClientID == "") != (a.GitHubUserID == 0) {
+		bad("github_client_id and github_user_id go together. The user ID is the number GitHub gives the account")
+	}
+	if a.SignIn() && publicURL == "" {
+		bad("sign-in needs a public_url, because a browser and the client both have to reach the hub")
+	}
+	seen := map[string]bool{}
+	for _, c := range a.Clients {
+		if !clientIDPattern.MatchString(c.ID) || seen[c.ID] || strings.HasPrefix(c.ID, "dyn-") {
+			bad("client %q: the ID must be a slug, used once, and not start with dyn-", c.ID)
+		}
+		seen[c.ID] = true
+		if c.Name == "" || len(c.RedirectURIs) == 0 {
+			bad("client %q: a name and at least one redirect address are required", c.ID)
+		}
+		for _, r := range c.RedirectURIs {
+			if err := oauth.CheckRedirect(r); err != nil {
+				bad("client %q: %v", c.ID, err)
+			}
+		}
+	}
 }
 
 // S3Endpoint returns the address of an S3 or R2 store.

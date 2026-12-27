@@ -33,6 +33,8 @@ type Request struct {
 	Vendor string  `json:"vendor,omitempty"`
 	Model  string  `json:"model,omitempty"`
 	Client string  `json:"client,omitempty"`
+	// SignIn enrols a credential with no bearer token.
+	SignIn bool `json:"sign_in,omitempty"`
 
 	// Credential is an ID, or an alias that one live credential holds.
 	Credential string `json:"credential,omitempty"`
@@ -73,14 +75,16 @@ type Credential struct {
 	Vendor  string     `json:"vendor,omitempty"`
 	Model   string     `json:"model,omitempty"`
 	Client  string     `json:"client,omitempty"`
+	SignIn  bool       `json:"sign_in,omitempty"`
 	Issued  time.Time  `json:"issued"`
 	Expires *time.Time `json:"expires,omitempty"`
 }
 
-// Enrolled is the result of enrol. The token is shown once.
+// Enrolled is the result of enrol. The token is shown once, and is empty
+// for a credential that clients sign in to.
 type Enrolled struct {
 	Credential Credential `json:"credential"`
-	Token      string     `json:"token"`
+	Token      string     `json:"token,omitempty"`
 	Endpoint   string     `json:"endpoint"`
 }
 
@@ -216,7 +220,7 @@ func (a *admin) state(c identity.Credential) string {
 func (a *admin) show(c identity.Credential) Credential {
 	out := Credential{
 		ID: c.ID, Alias: c.Alias, Tier: string(c.Tier), State: a.state(c), Grants: []Grant{},
-		Device: c.Device, Vendor: c.Vendor, Model: c.Model, Client: c.Client, Issued: c.Issued,
+		Device: c.Device, Vendor: c.Vendor, Model: c.Model, Client: c.Client, SignIn: c.SignIn, Issued: c.Issued,
 	}
 	for _, g := range c.Grants {
 		out.Grants = append(out.Grants, Grant{Space: g.Space, Path: g.Path, Access: g.Access.String()})
@@ -259,7 +263,7 @@ func describe(g identity.Grant) string {
 }
 
 func (a *admin) enrol(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
-	req := identity.EnrolRequest{Alias: r.Alias, Tier: identity.Tier(r.Tier), Device: r.Device, Vendor: r.Vendor, Model: r.Model, Client: r.Client}
+	req := identity.EnrolRequest{Alias: r.Alias, Tier: identity.Tier(r.Tier), Device: r.Device, Vendor: r.Vendor, Model: r.Model, Client: r.Client, SignIn: r.SignIn}
 	for _, g := range r.Grants {
 		parsed, err := a.parseGrant(g)
 		if err != nil {
@@ -282,7 +286,11 @@ func (a *admin) enrol(_ context.Context, r Request) (*plan.Plan, func(context.Co
 	if len(req.Grants) == 0 && req.Tier != identity.Curator {
 		p.Add("grant", "nothing", "the credential can reach nothing until you grant it something")
 	}
-	p.Add("show the bearer token once", "standard output", "the hub keeps only its hash")
+	if r.SignIn {
+		p.Add("offer it to clients at sign-in", r.Alias, "it has no bearer token")
+	} else {
+		p.Add("show the bearer token once", "standard output", "the hub keeps only its hash")
+	}
 	return p, func(ctx context.Context) (any, error) {
 		cred, token, err := a.Registry.Enrol(ctx, req)
 		if err != nil {
