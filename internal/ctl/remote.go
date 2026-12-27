@@ -339,6 +339,6 @@ func (r *run) purge() func(context.Context) error {
 func (r *run) alertTest() func(context.Context) error {
 	kind := r.fs.String("kind", "", "send one alert. Empty sends every one")
 	return func(ctx context.Context) error {
-		return r.change(ctx, "alert-test", admin.Request{Kind: *kind}, "sent. Check the alert channel")
+		return r.change(ctx, "alert-test", admin.Request{Kind: *kind}, "sent, and Telegram took every one. Check that they arrived")
 	}
 }

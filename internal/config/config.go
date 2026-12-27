@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/theorange7/foudia-context-hub/internal/alert"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
 	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
@@ -149,7 +150,27 @@ type Config struct {
 		TTL       Duration `json:"ttl"`
 		Heartbeat Duration `json:"heartbeat"`
 	} `json:"lease"`
+	Limits    Limits   `json:"limits"`
+	Alerts    Alerts   `json:"alerts"`
 	FlagWords []string `json:"flag_words"`
+}
+
+// Limits are counts per minute, except DenialBurst, which is a count within
+// ten minutes. Zero takes the default.
+type Limits struct {
+	PerCredential    int `json:"per_credential"`
+	PerAddressSignin int `json:"per_address_signin"`
+	RateSpike        int `json:"rate_spike"`
+	DenialBurst      int `json:"denial_burst"`
+}
+
+// Alerts says where alerts go. They always go to the log.
+type Alerts struct {
+	// TelegramChatID turns on delivery through a Telegram bot. The bot's
+	// token is in secrets.json.
+	TelegramChatID int64 `json:"telegram_chat_id,omitempty"`
+	// TelegramAPI overrides the Bot API's address, for a server of your own.
+	TelegramAPI string `json:"telegram_api,omitempty"`
 }
 
 // StorageKey is one runtime storage credential.
@@ -168,6 +189,8 @@ type Secrets struct {
 	Storage map[string]StorageKey `json:"storage"`
 	// GitHubClientSecret belongs to the app that proves the owner.
 	GitHubClientSecret string `json:"github_client_secret,omitempty"`
+	// TelegramToken belongs to the bot that sends alerts.
+	TelegramToken string `json:"telegram_bot_token,omitempty"`
 }
 
 // Defaults returns a config with every default set.
@@ -179,6 +202,7 @@ func Defaults(instance string) *Config {
 	c.Sessions.IdleTimeout = Duration(30 * time.Minute)
 	c.Lease.TTL = Duration(time.Minute)
 	c.Lease.Heartbeat = Duration(20 * time.Second)
+	c.Limits = Limits{PerCredential: 300, PerAddressSignin: 60, RateSpike: 600, DenialBurst: 10}
 	return c
 }
 
@@ -226,6 +250,14 @@ func (c *Config) Validate() error {
 		bad("checksum_mode must be empty or when_required")
 	}
 	c.Auth.validate(c.PublicURL, bad)
+	if l := c.Limits; l.PerCredential < 0 || l.PerAddressSignin < 0 || l.RateSpike < 0 || l.DenialBurst < 0 {
+		bad("every limit must be positive, or 0 for its default")
+	}
+	if c.Alerts.TelegramAPI != "" {
+		if err := alert.CheckTelegramAPI(c.Alerts.TelegramAPI); err != nil {
+			bad("telegram_api: %v", err)
+		}
+	}
 	if c.Auth.AccessTTL <= 0 || c.Auth.RefreshTTL < c.Auth.AccessTTL || c.Auth.CuratorTTL <= 0 || c.Sessions.IdleTimeout <= 0 || c.Lease.Heartbeat <= 0 || c.Lease.TTL < 2*c.Lease.Heartbeat {
 		bad("every duration must be positive, refresh_ttl at least access_ttl, and the lease ttl at least twice its heartbeat")
 	}
@@ -288,6 +320,21 @@ func (a Auth) validate(publicURL string, bad func(string, ...any)) {
 		}
 	}
 }
+
+// AlertSender returns what delivers alerts, or nil when they go to the log
+// only.
+func (c *Config) AlertSender(s *Secrets) (alert.Sender, error) {
+	switch {
+	case c.Alerts.TelegramChatID == 0:
+		return nil, nil
+	case s.TelegramToken == "":
+		return nil, errors.New("alerts are on and secrets.json holds no Telegram bot token. Run hubctl alerts")
+	}
+	return &alert.Telegram{Token: s.TelegramToken, ChatID: c.Alerts.TelegramChatID, API: c.Alerts.TelegramAPI}, nil
+}
+
+// AlertState is the file that remembers when each alert was last sent.
+const AlertState = "alerts.state.json"
 
 // S3Endpoint returns the address of an S3 or R2 store.
 func (s Storage) S3Endpoint() string {

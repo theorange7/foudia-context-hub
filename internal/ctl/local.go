@@ -421,6 +421,7 @@ func (r *run) verifyLog() func(context.Context) error {
 			return err
 		}
 		if broken {
+			r.reportBreak(ctx, out)
 			return coded{ExitGap, errors.New("an audit chain is broken")}
 		}
 		return nil

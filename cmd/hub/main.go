@@ -16,11 +16,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/admin"
 	"github.com/theorange7/foudia-context-hub/internal/alert"
+	"github.com/theorange7/foudia-context-hub/internal/audit"
 	"github.com/theorange7/foudia-context-hub/internal/config"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/lease"
@@ -42,12 +45,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "hub:", err)
 		os.Exit(1)
 	}
-}
-
-type logAlerts struct{ logger *slog.Logger }
-
-func (l logAlerts) Notify(ctx context.Context, a alert.Alert) {
-	l.logger.LogAttrs(ctx, slog.LevelWarn, "alert", slog.String("kind", string(a.Kind)), slog.Any("detail", a.Detail))
 }
 
 func run() error {
@@ -90,26 +87,49 @@ func run() error {
 }
 
 // serve runs the hub until ctx ends. An empty configDir is development mode.
-func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *stores.Set, secrets *config.Secrets, configDir string) error {
+func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *stores.Set, secrets *config.Secrets, configDir string) (err error) {
 	if c.Auth.SignIn() && secrets.GitHubClientSecret == "" {
 		return errors.New("sign-in is on and secrets.json holds no GitHub client secret. Run hubctl sign-in")
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	alerts := logAlerts{logger}
+	sender, err := c.AlertSender(secrets)
+	if err != nil {
+		return err
+	}
+	state := ""
+	if configDir != "" {
+		state = filepath.Join(configDir, config.AlertState)
+	}
+	alerts := alert.NewQueue(alert.QueueOptions{Instance: c.Instance, Sender: sender, Logger: logger, StatePath: state})
+	// The queue outlives ctx, so that an alert about a failed start or about
+	// the last requests still goes out.
+	alertCtx, stopAlerts := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAlerts()
+	go alerts.Run(alertCtx)
+	starting := true
+	defer func() {
+		if err != nil && starting && ctx.Err() == nil {
+			alerts.Notify(alertCtx, startFailure(err))
+		}
+		last, cancel := context.WithTimeout(alertCtx, 15*time.Second)
+		defer cancel()
+		alerts.Flush(last)
+	}()
 
 	// One hub writes to an instance. A second hub that finds a live lease
 	// exits with an error, before it reads any state.
 	held, err := lease.Acquire(ctx, set.Instance, time.Duration(c.Lease.TTL), nil)
 	if err != nil {
-		if errors.Is(err, lease.ErrHeld) {
-			alerts.Notify(ctx, alert.Alert{Kind: alert.LeaseConflict, Time: time.Now().UTC()})
-		}
 		return err
 	}
 	defer func() { _ = held.Release(context.WithoutCancel(ctx)) }()
+	var lost atomic.Bool
 	go func() {
 		if err := held.Heartbeat(ctx, time.Duration(c.Lease.Heartbeat)); err != nil {
+			lost.Store(true)
 			logger.Error("lease lost, stopping", "error", err.Error())
+			alerts.Notify(alertCtx, alert.Alert{Kind: alert.LeaseConflict, Time: time.Now().UTC(), Detail: map[string]string{
+				"detail": "this hub lost its lease while it ran, and it stopped"}})
 			stop()
 		}
 	}()
@@ -120,14 +140,18 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		return err
 	}
 	hub, err := server.New(ctx, server.Options{
-		PublicURL:           c.PublicURL,
-		Version:             version,
-		Identity:            registry,
-		Instance:            set.Instance,
-		Spaces:              set.Spaces,
-		Locked:              set.Locked,
-		FlagWords:           c.FlagWords,
-		Alerts:              alerts,
+		PublicURL: c.PublicURL,
+		Version:   version,
+		Identity:  registry,
+		Instance:  set.Instance,
+		Spaces:    set.Spaces,
+		Locked:    set.Locked,
+		FlagWords: c.FlagWords,
+		Alerts:    alerts,
+		Limits: server.Limits{
+			PerCredential: c.Limits.PerCredential, PerAddress: c.Limits.PerAddressSignin,
+			RateSpike: c.Limits.RateSpike, DenialBurst: c.Limits.DenialBurst,
+		},
 		Logger:              logger,
 		IdleTimeout:         time.Duration(c.Sessions.IdleTimeout),
 		ClientAddressHeader: c.ClientAddressHeader,
@@ -136,6 +160,8 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 	if err != nil {
 		return err
 	}
+
+	starting = false
 
 	if configDir == "" {
 		_, token, err := registry.Enrol(ctx, identity.EnrolRequest{
@@ -165,11 +191,15 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 	}
 
 	go hub.Run(ctx)
-	go flushConnections(ctx, registry, logger)
+	go flushConnections(ctx, registry, hub)
 	defer func() {
 		last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = registry.Flush(last)
+		if !lost.Load() {
+			// Another hub may own the audit chain by now.
+			hub.Close(last)
+		}
 	}()
 
 	public, err := net.Listen("tcp", c.Listen)
@@ -185,7 +215,7 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	logger.Info("started", "instance", c.Instance, "version", version, "listen", c.Listen, "paused", hub.Paused(), "sign_in", c.Auth.SignIn())
+	logger.Info("started", "instance", c.Instance, "version", version, "listen", c.Listen, "paused", hub.Paused(), "sign_in", c.Auth.SignIn(), "alerts_delivered", sender != nil)
 	fmt.Fprintf(os.Stderr, "listening on http://%s%s\n", public.Addr(), server.AgentPath)
 	if err := srv.Serve(public); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -214,7 +244,20 @@ func signIn(c *config.Config, secrets *config.Secrets, registry *identity.Regist
 	return in
 }
 
-func flushConnections(ctx context.Context, r *identity.Registry, logger *slog.Logger) {
+// startFailure is the alert for a hub that could not start.
+func startFailure(err error) alert.Alert {
+	a := alert.Alert{Kind: alert.StorageFailure, Time: time.Now().UTC(), Detail: map[string]string{
+		"detail": "the hub could not start. Its log says why"}}
+	switch {
+	case errors.Is(err, lease.ErrHeld):
+		a.Kind, a.Detail["detail"] = alert.LeaseConflict, "this hub did not start, because another holds the lease"
+	case errors.Is(err, audit.ErrBroken):
+		a.Kind = alert.ChainBreak
+	}
+	return a
+}
+
+func flushConnections(ctx context.Context, r *identity.Registry, hub *server.Hub) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -223,7 +266,7 @@ func flushConnections(ctx context.Context, r *identity.Registry, logger *slog.Lo
 			return
 		case <-ticker.C:
 			if err := r.Flush(ctx); err != nil {
-				logger.Error("connections not saved", "error", err.Error())
+				hub.StorageFailed(ctx, "instance", fmt.Errorf("connections not saved: %w", err))
 			}
 		}
 	}

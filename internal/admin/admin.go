@@ -105,10 +105,9 @@ type Status struct {
 	Credentials int      `json:"live_credentials"`
 }
 
-// AlertKinds is every alert the hub can send.
-var AlertKinds = []alert.Kind{
-	alert.SigninRejected, alert.BadCredential, alert.ClientRegistered, alert.CuratorSignin, alert.DenialBurst,
-	alert.RateSpike, alert.ChainBreak, alert.StorageFailure, alert.LeaseConflict, alert.NameFlagged,
+// AlertTester sends one test alert and reports whether it arrived.
+type AlertTester interface {
+	Test(ctx context.Context, k alert.Kind) error
 }
 
 // Options configures the admin path.
@@ -117,7 +116,7 @@ type Options struct {
 	Version  string
 	Hub      *server.Hub
 	Registry *identity.Registry
-	Alerts   alert.Notifier
+	Alerts   AlertTester
 	Now      func() time.Time
 }
 
@@ -490,7 +489,7 @@ func (a *admin) purge(ctx context.Context, r Request) (*plan.Plan, func(context.
 
 func (a *admin) alertTest(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
 	var kinds []alert.Kind
-	for _, k := range AlertKinds {
+	for _, k := range alert.AllKinds {
 		if r.Kind == "" || r.Kind == string(k) {
 			kinds = append(kinds, k)
 		}
@@ -503,8 +502,14 @@ func (a *admin) alertTest(_ context.Context, r Request) (*plan.Plan, func(contex
 		p.Add("send a test alert", string(k), "")
 	}
 	return p, func(ctx context.Context) (any, error) {
-		for _, k := range kinds {
-			a.Alerts.Notify(ctx, alert.Alert{Kind: k, Time: a.Now().UTC(), Detail: map[string]string{"test": "true"}})
+		for i, k := range kinds {
+			err := a.Alerts.Test(ctx, k)
+			if errors.Is(err, alert.ErrNoChannel) {
+				return nil, refusal{err}
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%d of %d arrived. %s did not: %w", i, len(kinds), k, err)
+			}
 		}
 		return map[string]int{"sent": len(kinds)}, nil
 	}, nil

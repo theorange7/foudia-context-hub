@@ -360,6 +360,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 		"provision":   {},
 		"storage-key": {"--ref", "instance"},
 		"sign-in":     {"--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242"},
+		"alerts":      {"--chat-id", "42"},
 		"check-store": {},
 		"verify-log":  {},
 		"install":     {"--binary", m.hub, "--root", root, "--unit-dir", units, "--start"},
