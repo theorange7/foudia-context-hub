@@ -1,6 +1,7 @@
 package notebook
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,17 +9,25 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/audit"
+	"github.com/theorange7/foudia-context-hub/internal/limit"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
 // MaxText is the largest document the notebook accepts, in bytes.
 const MaxText = 100_000
+
+// writeLimit bounds one write, so that a store that hangs does not hold the
+// space's sequencer for ever. The slowest write rebuilds the registry, which
+// reads every project one by one, and it needs room on a slow store.
+const writeLimit = time.Minute
 
 var (
 	// ErrNotFound means the file, project or content copy does not exist.
@@ -31,6 +40,9 @@ var (
 	ErrInvalid = errors.New("notebook: invalid request")
 	// ErrArchived means the project is archived.
 	ErrArchived = errors.New("notebook: project is archived")
+	// ErrLimit means the write would pass a cap: on what one credential may
+	// make, or on what the registry can hold.
+	ErrLimit = errors.New("notebook: over a limit")
 )
 
 // StaleError rejects an edit that was not based on the current text. It
@@ -43,6 +55,9 @@ func (*StaleError) Error() string { return "notebook: stale edit" }
 type Actor struct {
 	CredentialID string
 	Alias        string
+	// Device and App go on the audit record and nowhere else.
+	Device string
+	App    string
 }
 
 // Op identifies one write operation. A repeated WriteID from the same
@@ -58,7 +73,9 @@ type Op struct {
 
 // Stamp is kept beside a file, outside its Markdown body.
 type Stamp struct {
-	Kind         Kind       `json:"kind"`
+	Kind Kind `json:"kind"`
+	// Was is the kind that a file in trash had before it was deleted.
+	Was          Kind       `json:"was,omitempty"`
 	Type         string     `json:"type,omitempty"`
 	Title        string     `json:"title,omitempty"`
 	CreatedBy    string     `json:"created_by"`
@@ -68,6 +85,9 @@ type Stamp struct {
 	Fingerprint  string     `json:"fingerprint"`
 	SupersededBy string     `json:"superseded_by,omitempty"`
 	Expires      *time.Time `json:"expires,omitempty"`
+	// Credential is the ID of who made a claim. Agents on two devices can
+	// share an alias, and each has its own allowance. No agent sees it.
+	Credential string `json:"credential,omitempty"`
 }
 
 // Doc is a file and its stamp.
@@ -133,6 +153,17 @@ type Space struct {
 	// unsettled is true after a write failed part way. The next write
 	// finishes it first.
 	unsettled bool
+	// noReturn ends the caller's power to cancel the write under way. It
+	// returns an error when the caller has cancelled already. It is nil
+	// while an earlier write is being finished.
+	noReturn func() error
+
+	// claimsMu guards claims. A holder of mu may take it, and never the
+	// other way round.
+	claimsMu sync.Mutex
+	claims   map[string]*claimIndex // by project
+	// newClaims counts the claims each credential makes.
+	newClaims *limit.Bucket
 }
 
 // Open opens a space. Content copies and the audit chain go to locked,
@@ -148,7 +179,10 @@ func Open(ctx context.Context, slug string, files, locked storage.Store, now fun
 	if err != nil {
 		return nil, err
 	}
-	s := &Space{slug: slug, files: files, locked: locked, chain: chain, now: now}
+	s := &Space{
+		slug: slug, files: files, locked: locked, chain: chain, now: now,
+		claims: map[string]*claimIndex{}, newClaims: limit.NewBucket(claimBurst, claimEvery, now),
+	}
 	if err := s.Reconcile(ctx); err != nil {
 		return nil, err
 	}
@@ -177,15 +211,35 @@ func writeKey(op Op) string {
 
 // once runs fn unless the write ID was used before, in which case it
 // returns the first result. The caller holds the sequencer.
-func (s *Space) once(ctx context.Context, op Op, fn func() (Result, error)) (Result, error) {
+//
+// The caller can cancel the write until its first audit record. From then on it runs
+// to its end, bounded by writeLimit alone, so a caller that goes away leaves
+// no half of a write behind.
+func (s *Space) once(caller context.Context, op Op, fn func(context.Context) (Result, error)) (Result, error) {
 	if !writeIDPattern.MatchString(op.WriteID) {
 		return Result{}, fmt.Errorf("%w: write_id must be 8 to 128 characters of letters, digits and . _ : -", ErrInvalid)
 	}
+	if err := caller.Err(); err != nil {
+		return Result{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(caller), writeLimit)
+	defer cancel()
 	if s.unsettled {
+		// This finishes another call's write, so this caller cannot cancel
+		// it either.
 		if err := s.Reconcile(ctx); err != nil {
 			return Result{}, err
 		}
 	}
+	stop := context.AfterFunc(caller, cancel)
+	defer stop()
+	defer func() { s.noReturn = nil }()
+	s.noReturn = sync.OnceValue(func() error {
+		if !stop() {
+			return caller.Err()
+		}
+		return nil
+	})
 	key := writeKey(op)
 	if obj, err := s.files.Read(ctx, key); err == nil {
 		var first Result
@@ -197,15 +251,33 @@ func (s *Space) once(ctx context.Context, op Op, fn func() (Result, error)) (Res
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		return Result{}, err
 	}
-	res, err := fn()
+	res, err := fn(ctx)
 	if err != nil {
 		return Result{}, err
 	}
-	data, _ := json.Marshal(res)
-	if _, err := s.files.Write(ctx, key, data, storage.IfAbsent()); err != nil {
-		return Result{}, fmt.Errorf("notebook: record write id: %w", err)
+	if err := s.remember(ctx, op, res); err != nil {
+		return Result{}, err
 	}
+	s.unsettled = false
 	return res, nil
+}
+
+// hold makes sure that the caller can no longer cancel. It comes right
+// before an audit record, which must not stand without the rest of its write.
+func (s *Space) hold() error {
+	if s.noReturn == nil {
+		return nil
+	}
+	return s.noReturn()
+}
+
+// remember keeps an operation's result under its write ID.
+func (s *Space) remember(ctx context.Context, op Op, res Result) error {
+	data, _ := json.Marshal(res)
+	if err := storage.Create(ctx, s.files, writeKey(op), data); err != nil {
+		return fmt.Errorf("notebook: record write id: %w", err)
+	}
+	return nil
 }
 
 func (s *Space) stamp(ctx context.Context, path string) (Stamp, bool, error) {
@@ -258,77 +330,202 @@ func (s *Space) exists(ctx context.Context, path string) (Doc, bool, error) {
 	return doc, err == nil, err
 }
 
+// commit is kept in the audit record of a write. It holds what the write
+// still has to do once the record is in the chain, so that a hub that stops
+// part way finishes the write and does not repeat it.
+type commit struct {
+	WriteID string `json:"write_id"`
+	// Result is what the whole operation returns.
+	Result Result `json:"result"`
+	// Stamp is the file's new stamp, or the last one of a removed file.
+	Stamp *Stamp `json:"stamp,omitempty"`
+	Then  *rest  `json:"then,omitempty"`
+}
+
+// rest is the part of an operation that follows its first file. Each step
+// may run again without harm.
+type rest struct {
+	// Supersede is the earlier entry that the new file replaces.
+	Supersede string   `json:"supersede,omitempty"`
+	Project   *Project `json:"project,omitempty"`
+	// Remove is the path that the new file was moved from.
+	Remove string `json:"remove,omitempty"`
+	// Registry rebuilds the project registry.
+	Registry bool `json:"registry,omitempty"`
+}
+
+func encode(c commit) json.RawMessage {
+	data, _ := json.Marshal(c)
+	return data
+}
+
+// write is one file that put lands.
+type write struct {
+	path, text, base string
+	// result is what the operation returns when that is not this file.
+	result *Result
+	then   *rest
+	mutate func(st *Stamp)
+}
+
 // put lands one accepted write in the order the design fixes: content
-// copy, audit record, file. The audit record is the commit point. A file
-// write that fails after it is finished by Reconcile on the next start.
-func (s *Space) put(ctx context.Context, op Op, path, text, base string, mutate func(st *Stamp)) (string, error) {
-	if len(text) > MaxText {
-		return "", fmt.Errorf("%w: text is over %d bytes", ErrInvalid, MaxText)
+// copy, audit record, file. The audit record is the commit point. What fails
+// after it is finished by Reconcile, on the next write or the next start.
+func (s *Space) put(ctx context.Context, op Op, w write) (Result, error) {
+	if len(w.text) > MaxText {
+		return Result{}, fmt.Errorf("%w: text is over %d bytes", ErrInvalid, MaxText)
 	}
-	fp := Fingerprint(text)
-	if _, err := s.locked.Write(ctx, copyKey(fp), []byte(text), storage.IfAbsent()); err != nil && !errors.Is(err, storage.ErrPrecondition) {
-		return "", fmt.Errorf("notebook: content copy: %w", err)
+	fp := Fingerprint(w.text)
+	if err := storage.Create(ctx, s.locked, copyKey(fp), []byte(w.text)); err != nil {
+		return Result{}, fmt.Errorf("notebook: content copy: %w", err)
 	}
 	now := s.now().UTC()
+	st, existed, err := s.stamp(ctx, w.path)
+	if err != nil {
+		return Result{}, err
+	}
+	if !existed {
+		st = Stamp{Kind: KindOf(w.path), CreatedBy: op.Actor.Alias, CreatedAt: now}
+	}
+	st.EditedBy, st.EditedAt, st.Fingerprint = op.Actor.Alias, now, fp
+	if w.mutate != nil {
+		w.mutate(&st)
+	}
+	res := Result{Path: w.path, Fingerprint: fp}
+	if w.result != nil {
+		res = *w.result
+	}
+	if err := s.hold(); err != nil {
+		return Result{}, err
+	}
 	s.unsettled = true
 	if _, err := s.chain.Append(ctx, audit.Record{
 		Time:       now,
 		Credential: op.Actor.CredentialID,
 		Alias:      op.Actor.Alias,
+		Device:     op.Actor.Device,
+		App:        op.Actor.App,
 		Session:    op.Session,
 		Tool:       op.Tool,
 		Event:      "write",
-		Path:       path,
-		BaseFP:     base,
+		Path:       w.path,
+		BaseFP:     w.base,
 		NewFP:      fp,
 		Outcome:    "ok",
+		Commit:     encode(commit{WriteID: op.WriteID, Result: res, Stamp: &st, Then: w.then}),
 	}); err != nil {
-		return "", err
+		return Result{}, err
 	}
-	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		if _, err = s.files.Write(ctx, fileKey(path), []byte(text), storage.Always()); err == nil {
+		if _, err = s.files.Write(ctx, fileKey(w.path), []byte(w.text), storage.Always()); err == nil {
 			break
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("notebook: file write: %w", err)
+		return Result{}, fmt.Errorf("notebook: file write: %w", err)
 	}
-	st, existed, err := s.stamp(ctx, path)
+	err = s.saveStamp(ctx, w.path, st)
+	// The store can take the stamp and lose the answer. So a claim goes in
+	// the index either way: one too many until the next write settles it is
+	// better than one that nobody sees.
+	s.noteClaim(w.path, st, w.text)
 	if err != nil {
-		return "", err
+		return Result{}, fmt.Errorf("notebook: stamp write: %w", err)
 	}
-	if !existed {
-		st = Stamp{Kind: KindOf(path), CreatedBy: op.Actor.Alias, CreatedAt: now}
+	return res, s.carryOut(ctx, op, w.path, res, w.then)
+}
+
+// carryOut does what an operation has left after the file at path landed.
+func (s *Space) carryOut(ctx context.Context, op Op, path string, res Result, then *rest) error {
+	if then == nil {
+		return nil
 	}
-	st.EditedBy, st.EditedAt, st.Fingerprint = op.Actor.Alias, now, fp
-	if mutate != nil {
-		mutate(&st)
+	if then.Supersede != "" {
+		earlier, ok, err := s.stamp(ctx, then.Supersede)
+		if err != nil {
+			return err
+		}
+		if ok && earlier.SupersededBy == "" {
+			if err := s.supersede(ctx, op, then.Supersede, earlier, path, res); err != nil {
+				return err
+			}
+		}
 	}
-	if err := s.saveStamp(ctx, path, st); err != nil {
-		return "", fmt.Errorf("notebook: stamp write: %w", err)
+	if then.Project != nil {
+		data, _ := json.Marshal(then.Project)
+		if _, err := s.files.Write(ctx, projectKey(then.Project.Slug), data, storage.Always()); err != nil {
+			return err
+		}
 	}
-	s.unsettled = false
-	return fp, nil
+	if then.Remove != "" {
+		cur, exists, err := s.exists(ctx, then.Remove)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if err := s.remove(ctx, op, cur, res); err != nil {
+				return err
+			}
+		}
+	}
+	if then.Registry {
+		projects, err := s.Projects(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := s.put(ctx, op, registryWrite(projects, &res, nil)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// supersede marks an entry as replaced by the one at path, with an audit
+// record first. The entry keeps its text. Only its stamp changes.
+func (s *Space) supersede(ctx context.Context, op Op, old string, st Stamp, path string, res Result) error {
+	st.SupersededBy = path
+	s.unsettled = true
+	if _, err := s.chain.Append(ctx, audit.Record{
+		Time: s.now().UTC(), Credential: op.Actor.CredentialID, Alias: op.Actor.Alias, Device: op.Actor.Device, App: op.Actor.App, Session: op.Session,
+		Tool: op.Tool, Event: "supersede", Path: old, Detail: path, BaseFP: st.Fingerprint, Outcome: "ok",
+		Commit: encode(commit{WriteID: op.WriteID, Result: res, Stamp: &st}),
+	}); err != nil {
+		return err
+	}
+	return s.finishSupersede(ctx, old, st)
+}
+
+func (s *Space) finishSupersede(ctx context.Context, old string, st Stamp) error {
+	if err := s.saveStamp(ctx, old, st); err != nil {
+		return err
+	}
+	s.noteClaim(old, st, "")
+	return nil
 }
 
 // remove deletes a file and its stamp, with an audit record first.
-func (s *Space) remove(ctx context.Context, op Op, path, base string) error {
+func (s *Space) remove(ctx context.Context, op Op, cur Doc, res Result) error {
+	if err := s.hold(); err != nil {
+		return err
+	}
 	s.unsettled = true
 	if _, err := s.chain.Append(ctx, audit.Record{
 		Time:       s.now().UTC(),
 		Credential: op.Actor.CredentialID,
 		Alias:      op.Actor.Alias,
+		Device:     op.Actor.Device,
+		App:        op.Actor.App,
 		Session:    op.Session,
 		Tool:       op.Tool,
 		Event:      "remove",
-		Path:       path,
-		BaseFP:     base,
+		Path:       cur.Path,
+		BaseFP:     cur.Fingerprint,
 		Outcome:    "ok",
+		Commit:     encode(commit{WriteID: op.WriteID, Result: res, Stamp: &cur.Stamp}),
 	}); err != nil {
 		return err
 	}
-	return s.finishRemove(ctx, path)
+	return s.finishRemove(ctx, cur.Path)
 }
 
 func (s *Space) finishRemove(ctx context.Context, path string) error {
@@ -338,16 +535,23 @@ func (s *Space) finishRemove(ctx context.Context, path string) error {
 	if err := s.files.Delete(ctx, stampKey(path)); err != nil {
 		return err
 	}
-	s.unsettled = false
+	s.noteClaim(path, Stamp{}, "")
 	return nil
 }
 
 // Reconcile checks the newest record that changed a file against the file
-// it names, and finishes a write that was cut short. No write starts until
-// the one before it is whole, so only the newest can be unfinished. Records
-// of reads and refusals may follow it.
+// it names, and finishes an operation that was cut short. No write starts
+// until the one before it is whole, so only the newest can be unfinished.
+// Records of reads and refusals may follow it.
+//
+// A record that the store did not confirm is decided first. Its caller was
+// told that the write failed, but if the record is on the chain the write
+// counts, and its file must follow. If it is not, a record that takes its
+// place keeps it from landing behind the next write's back.
 func (s *Space) Reconcile(ctx context.Context) error {
-	if err := s.chain.Settle(ctx); err != nil {
+	if err := s.chain.Settle(ctx, audit.Record{
+		Time: s.now().UTC(), Event: "settle", Detail: "takes the place of a record that was not saved", Outcome: "ok",
+	}); err != nil {
 		return err
 	}
 	last := s.chain.LastWrite()
@@ -359,20 +563,51 @@ func (s *Space) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A record from before commits were kept has none. Its file and stamp
+	// are finished as far as the record goes.
+	var c commit
+	if rec.Commit != nil {
+		if err := json.Unmarshal(rec.Commit, &c); err != nil {
+			return fmt.Errorf("notebook: commit of record %d: %w", last, err)
+		}
+	}
+	op := Op{WriteID: c.WriteID, Actor: Actor{CredentialID: rec.Credential, Alias: rec.Alias, Device: rec.Device, App: rec.App}, Session: rec.Session, Tool: rec.Tool}
 	switch rec.Event {
 	case "write":
-		doc, ok, err := s.exists(ctx, rec.Path)
-		if err != nil {
+		if err := s.finishWrite(ctx, rec, c.Stamp); err != nil {
 			return err
 		}
-		st, existed, err := s.stamp(ctx, rec.Path)
-		if err != nil {
+		if err := s.carryOut(ctx, op, rec.Path, c.Result, c.Then); err != nil {
 			return err
 		}
-		if ok && doc.Fingerprint == rec.NewFP && existed && st.Fingerprint == rec.NewFP {
-			s.unsettled = false
-			return nil
+	case "remove":
+		if err := s.finishRemove(ctx, rec.Path); err != nil {
+			return err
 		}
+	case "supersede":
+		// A record from before commits were kept does not say what to write.
+		if c.Stamp != nil {
+			if err := s.finishSupersede(ctx, rec.Path, *c.Stamp); err != nil {
+				return err
+			}
+		}
+	}
+	if c.WriteID != "" {
+		if err := s.remember(ctx, op, c.Result); err != nil && !errors.Is(err, storage.ErrPrecondition) {
+			return err
+		}
+	}
+	s.unsettled = false
+	return nil
+}
+
+func (s *Space) finishWrite(ctx context.Context, rec audit.Record, want *Stamp) error {
+	doc, ok, err := s.exists(ctx, rec.Path)
+	if err != nil {
+		return err
+	}
+	text := doc.Text
+	if !ok || doc.Fingerprint != rec.NewFP {
 		copied, err := s.locked.Read(ctx, copyKey(rec.NewFP))
 		if err != nil {
 			return fmt.Errorf("notebook: reconcile %s: content copy %s: %w", rec.Path, rec.NewFP, err)
@@ -380,17 +615,29 @@ func (s *Space) Reconcile(ctx context.Context) error {
 		if _, err := s.files.Write(ctx, fileKey(rec.Path), copied.Data, storage.Always()); err != nil {
 			return err
 		}
+		text = string(copied.Data)
+	}
+	have, existed, err := s.stamp(ctx, rec.Path)
+	if err != nil {
+		return err
+	}
+	st := have
+	switch {
+	case want != nil:
+		st = *want
+	case !existed || have.Fingerprint != rec.NewFP:
 		if !existed {
 			st = Stamp{Kind: KindOf(rec.Path), CreatedBy: rec.Alias, CreatedAt: rec.Time}
 		}
 		st.EditedBy, st.EditedAt, st.Fingerprint = rec.Alias, rec.Time, rec.NewFP
+	}
+	was, _ := json.Marshal(have)
+	if is, _ := json.Marshal(st); !existed || !bytes.Equal(was, is) {
 		if err := s.saveStamp(ctx, rec.Path, st); err != nil {
 			return err
 		}
-		s.unsettled = false
-	case "remove":
-		return s.finishRemove(ctx, rec.Path)
 	}
+	s.noteClaim(rec.Path, st, text)
 	return nil
 }
 
@@ -412,7 +659,7 @@ func (s *Space) Project(ctx context.Context, slug string) (Project, error) {
 
 // Projects lists every project in the space by slug.
 func (s *Space) Projects(ctx context.Context) ([]Project, error) {
-	var out []Project
+	var slugs []string
 	cursor := ""
 	for {
 		page, err := s.files.List(ctx, "projects/", cursor, 1000)
@@ -424,19 +671,55 @@ func (s *Space) Projects(ctx context.Context) ([]Project, error) {
 			if strings.Contains(slug, "/") {
 				continue
 			}
-			p, err := s.Project(ctx, slug)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, p)
+			slugs = append(slugs, slug)
 		}
 		if page.Next == "" {
 			break
 		}
 		cursor = page.Next
 	}
+	// A write waits for this while it holds the space, so the reads go
+	// together.
+	out := make([]Project, len(slugs))
+	if err := together(len(slugs), func(i int) (err error) {
+		out[i], err = s.Project(ctx, slugs[i])
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return out, nil
+}
+
+// storeReaders is how many objects are read at once when there are many.
+const storeReaders = 16
+
+// together calls fn with 0 to n-1, several at once. After an error it starts
+// no more, and returns the first.
+func together(n int, fn func(i int) error) error {
+	errs := make([]error, n)
+	turn := make(chan struct{}, storeReaders)
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for i := range n {
+		turn <- struct{}{}
+		if failed.Load() {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-turn }()
+			if errs[i] = fn(i); errs[i] != nil {
+				failed.Store(true)
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // gate checks that a path's project exists and accepts the write.
@@ -459,46 +742,36 @@ func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func (s *Space) rebuildRegistry(ctx context.Context, op Op) error {
-	projects, err := s.Projects(ctx)
-	if err != nil {
-		return err
-	}
-	var b strings.Builder
-	b.WriteString("# Projects\n\n")
-	for _, p := range projects {
-		fmt.Fprintf(&b, "- `%s` (%s): %s. %s\n", p.Slug, p.State, oneLine(p.Name), oneLine(p.Summary))
-	}
-	_, err = s.put(ctx, op, RegistryPath, b.String(), "", func(st *Stamp) { st.Kind = Registry })
-	return err
-}
-
 // CreateProject adds a project, its brief and its line in the registry.
 func (s *Space) CreateProject(ctx context.Context, op Op, slug, name, summary string) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
 		name, summary = oneLine(name), oneLine(summary)
-		if !SlugPattern.MatchString(slug) || name == "" || len(name) > 100 || len(summary) > 300 {
-			return Result{}, fmt.Errorf("%w: a project needs a slug, a name of 100 characters or fewer and a summary of 300 or fewer", ErrInvalid)
+		if !SlugPattern.MatchString(slug) || name == "" || len(name) > maxName || len(summary) > maxSummary {
+			return Result{}, fmt.Errorf("%w: a project needs a slug, a name of %d characters or fewer and a summary of %d or fewer", ErrInvalid, maxName, maxSummary)
 		}
-		p := Project{Slug: slug, Name: name, Summary: summary, State: Active, CreatedBy: op.Actor.Alias, Created: s.now().UTC()}
-		data, _ := json.Marshal(p)
-		if _, err := s.files.Write(ctx, projectKey(slug), data, storage.IfAbsent()); err != nil {
-			if errors.Is(err, storage.ErrPrecondition) {
-				return Result{}, ErrExists
-			}
-			return Result{}, err
-		}
-		path := "projects/" + slug + "/brief.md"
-		fp, err := s.put(ctx, op, path, "# "+name+"\n\n"+summary+"\n", "", func(st *Stamp) { st.Kind = Curated })
+		projects, err := s.Projects(ctx)
 		if err != nil {
 			return Result{}, err
 		}
-		if err := s.rebuildRegistry(ctx, op); err != nil {
-			return Result{}, err
+		if slices.ContainsFunc(projects, func(have Project) bool { return have.Slug == slug }) {
+			return Result{}, ErrExists
 		}
-		return Result{Path: path, Fingerprint: fp}, nil
+		p := Project{Slug: slug, Name: name, Summary: summary, State: Active, CreatedBy: op.Actor.Alias, Created: s.now().UTC()}
+		// The registry has to list the project, so one that does not fit is
+		// refused before any part of it exists.
+		if registrySize(append(projects, p)) > MaxText {
+			return Result{}, fmt.Errorf("%w: the project list of this space is full, so nothing was created. Use a project that is there, and tell the owner", ErrLimit)
+		}
+		return s.put(ctx, op, write{
+			path: "projects/" + slug + "/brief.md",
+			text: "# " + name + "\n\n" + summary + "\n",
+			then: &rest{Project: &p, Registry: true},
+			mutate: func(st *Stamp) {
+				st.Kind = Curated
+			},
+		})
 	})
 }
 
@@ -506,7 +779,7 @@ func (s *Space) CreateProject(ctx context.Context, op Op, slug, name, summary st
 func (s *Space) SetProjectState(ctx context.Context, op Op, slug, state string) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
 		if state != Active && state != Paused && state != Archived {
 			return Result{}, fmt.Errorf("%w: state must be active, paused or archived", ErrInvalid)
 		}
@@ -515,18 +788,16 @@ func (s *Space) SetProjectState(ctx context.Context, op Op, slug, state string) 
 			return Result{}, err
 		}
 		p.State = state
-		data, _ := json.Marshal(p)
-		if _, err := s.files.Write(ctx, projectKey(slug), data, storage.Always()); err != nil {
-			return Result{}, err
-		}
-		if err := s.rebuildRegistry(ctx, op); err != nil {
-			return Result{}, err
-		}
-		doc, err := s.Read(ctx, RegistryPath)
+		projects, err := s.Projects(ctx)
 		if err != nil {
 			return Result{}, err
 		}
-		return Result{Path: RegistryPath, Fingerprint: doc.Fingerprint}, nil
+		for i := range projects {
+			if projects[i].Slug == slug {
+				projects[i] = p
+			}
+		}
+		return s.put(ctx, op, registryWrite(projects, nil, &rest{Project: &p}))
 	})
 }
 
@@ -564,10 +835,13 @@ func titleSlug(title string) string {
 // AddEntry creates one entry. An entry is created once and never edited.
 // With no project it lands in the inbox.
 func (s *Space) AddEntry(ctx context.Context, op Op, req EntryRequest) (Result, error) {
+	if req.Type == "claim" {
+		s.readyClaims(ctx, req.Project)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
-		folder, ok := entryFolder[req.Type]
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
+		dir, ok := EntryDir(req.Project, req.Type)
 		if !ok {
 			return Result{}, fmt.Errorf("%w: type must be note, log, decision or claim", ErrInvalid)
 		}
@@ -580,17 +854,14 @@ func (s *Space) AddEntry(ctx context.Context, op Op, req EntryRequest) (Result, 
 		if req.Supersedes != "" && req.Type != "decision" && req.Type != "claim" {
 			return Result{}, fmt.Errorf("%w: only a decision or a claim supersedes another", ErrInvalid)
 		}
-		dir := "inbox/"
-		if req.Project != "" {
-			if !SlugPattern.MatchString(req.Project) {
-				return Result{}, ErrNotFound
-			}
-			dir = "projects/" + req.Project + "/" + folder + "/"
+		if req.Project != "" && !SlugPattern.MatchString(req.Project) {
+			return Result{}, ErrNotFound
 		}
 		if err := s.gate(ctx, op, dir+"x.md"); err != nil {
 			return Result{}, err
 		}
 
+		var then *rest
 		var earlier Stamp
 		if req.Supersedes != "" {
 			old, err := Clean(req.Supersedes)
@@ -602,6 +873,7 @@ func (s *Space) AddEntry(ctx context.Context, op Op, req EntryRequest) (Result, 
 			if err != nil {
 				return Result{}, err
 			}
+			then = &rest{Supersede: old}
 			earlier = doc.Stamp
 			switch {
 			case earlier.Kind != Entry || earlier.Type != req.Type || ProjectOf(old) != req.Project:
@@ -623,26 +895,18 @@ func (s *Space) AddEntry(ctx context.Context, op Op, req EntryRequest) (Result, 
 		} else if exists {
 			return Result{}, ErrExists
 		}
-		fp, err := s.put(ctx, op, path, req.Text, "", func(st *Stamp) {
+		// Check-in shows no claim from the inbox.
+		if req.Type == "claim" && req.Project != "" {
+			if err := s.allowClaim(op, req, earlier); err != nil {
+				return Result{}, err
+			}
+		}
+		return s.put(ctx, op, write{path: path, text: req.Text, then: then, mutate: func(st *Stamp) {
 			st.Kind, st.Type, st.Title, st.Expires = Entry, req.Type, oneLine(req.Title), req.Expires
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		if req.Supersedes != "" {
-			// The earlier entry keeps its text. Only its stamp changes.
-			if _, err := s.chain.Append(ctx, audit.Record{
-				Time: now, Credential: op.Actor.CredentialID, Alias: op.Actor.Alias, Session: op.Session,
-				Tool: op.Tool, Event: "supersede", Path: req.Supersedes, BaseFP: earlier.Fingerprint, Outcome: "ok",
-			}); err != nil {
-				return Result{}, err
+			if req.Type == "claim" {
+				st.Credential = op.Actor.CredentialID
 			}
-			earlier.SupersededBy = path
-			if err := s.saveStamp(ctx, req.Supersedes, earlier); err != nil {
-				return Result{}, err
-			}
-		}
-		return Result{Path: path, Fingerprint: fp}, nil
+		}})
 	})
 }
 
@@ -662,7 +926,7 @@ type PageRequest struct {
 func (s *Space) EditPage(ctx context.Context, op Op, req PageRequest) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
 		cur, exists, err := s.exists(ctx, req.Path)
 		if err != nil {
 			return Result{}, err
@@ -684,8 +948,7 @@ func (s *Space) EditPage(ctx context.Context, op Op, req PageRequest) (Result, e
 			if req.Base != "" || req.Delete {
 				return Result{}, ErrNotFound
 			}
-			fp, err := s.put(ctx, op, req.Path, req.Text, "", func(st *Stamp) { st.Kind = Shared })
-			return Result{Path: req.Path, Fingerprint: fp}, err
+			return s.put(ctx, op, write{path: req.Path, text: req.Text, mutate: func(st *Stamp) { st.Kind = Shared }})
 		}
 		if req.Base != cur.Fingerprint {
 			return Result{}, &StaleError{Current: cur}
@@ -693,24 +956,25 @@ func (s *Space) EditPage(ctx context.Context, op Op, req PageRequest) (Result, e
 		if req.Delete {
 			return s.trash(ctx, op, cur)
 		}
-		fp, err := s.put(ctx, op, req.Path, req.Text, req.Base, nil)
-		return Result{Path: req.Path, Fingerprint: fp}, err
+		return s.put(ctx, op, write{path: req.Path, text: req.Text, base: req.Base})
 	})
 }
 
 func (s *Space) trash(ctx context.Context, op Op, cur Doc) (Result, error) {
-	dest := "trash/" + cur.Path
-	fp, err := s.put(ctx, op, dest, cur.Text, "", func(st *Stamp) {
-		st.Kind, st.Type, st.Title = Trash, cur.Stamp.Type, cur.Stamp.Title
-		st.CreatedBy, st.CreatedAt = cur.Stamp.CreatedBy, cur.Stamp.CreatedAt
+	return s.put(ctx, op, write{
+		path: "trash/" + cur.Path, text: cur.Text, then: &rest{Remove: cur.Path},
+		mutate: func(st *Stamp) {
+			carry(st, cur.Stamp)
+			st.Kind, st.Was = Trash, cur.Stamp.Kind
+		},
 	})
-	if err != nil {
-		return Result{}, err
-	}
-	if err := s.remove(ctx, op, cur.Path, cur.Fingerprint); err != nil {
-		return Result{}, err
-	}
-	return Result{Path: dest, Fingerprint: fp}, nil
+}
+
+// carry copies everything that stays with a document when its path changes.
+func carry(st *Stamp, from Stamp) {
+	st.Kind, st.Type, st.Title = from.Kind, from.Type, from.Title
+	st.CreatedBy, st.CreatedAt = from.CreatedBy, from.CreatedAt
+	st.SupersededBy, st.Expires, st.Credential = from.SupersededBy, from.Expires, from.Credential
 }
 
 // CuratePage creates or edits a curated page. Only the curator calls it.
@@ -718,7 +982,7 @@ func (s *Space) trash(ctx context.Context, op Op, cur Doc) (Result, error) {
 func (s *Space) CuratePage(ctx context.Context, op Op, req PageRequest) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
 		cur, exists, err := s.exists(ctx, req.Path)
 		if err != nil {
 			return Result{}, err
@@ -741,8 +1005,7 @@ func (s *Space) CuratePage(ctx context.Context, op Op, req PageRequest) (Result,
 			}
 			return Result{}, &StaleError{Current: cur}
 		}
-		fp, err := s.put(ctx, op, req.Path, req.Text, req.Base, func(st *Stamp) { st.Kind = Curated })
-		return Result{Path: req.Path, Fingerprint: fp}, err
+		return s.put(ctx, op, write{path: req.Path, text: req.Text, base: req.Base, mutate: func(st *Stamp) { st.Kind = Curated }})
 	})
 }
 
@@ -750,7 +1013,7 @@ func (s *Space) CuratePage(ctx context.Context, op Op, req PageRequest) (Result,
 func (s *Space) Move(ctx context.Context, op Op, from, to string) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
 		cur, err := s.Read(ctx, from)
 		if err != nil {
 			return Result{}, err
@@ -768,32 +1031,41 @@ func (s *Space) Move(ctx context.Context, op Op, from, to string) (Result, error
 				return Result{}, err
 			}
 		}
-		fp, err := s.put(ctx, op, to, cur.Text, "", func(st *Stamp) {
+		return s.put(ctx, op, write{path: to, text: cur.Text, then: &rest{Remove: from}, mutate: func(st *Stamp) {
 			kind := KindOf(to)
-			if cur.Stamp.Kind == Curated && kind == Shared {
+			if kind == Shared && (cur.Stamp.Kind == Curated || cur.Stamp.Kind == Trash && cur.Stamp.Was == Curated) {
 				kind = Curated
 			}
-			st.Kind, st.Type, st.Title, st.Expires = kind, cur.Stamp.Type, cur.Stamp.Title, cur.Stamp.Expires
-			st.CreatedBy, st.CreatedAt = cur.Stamp.CreatedBy, cur.Stamp.CreatedAt
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		if err := s.remove(ctx, op, from, cur.Fingerprint); err != nil {
-			return Result{}, err
-		}
-		return Result{Path: to, Fingerprint: fp}, nil
+			carry(st, cur.Stamp)
+			st.Kind = kind
+		}})
 	})
 }
 
 // Restore returns a file to an earlier content copy. The restore is itself
 // a logged write. The fingerprint must be one this path has held.
 func (s *Space) Restore(ctx context.Context, op Op, path, fingerprint string) (Result, error) {
+	// The walk through the history can be long, so it runs before the
+	// sequencer is taken. Under it, only what was written since is read.
+	before, err := s.past(ctx, path, fingerprint, 0)
+	if err != nil {
+		return Result{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
-		if err := s.CheckRestore(ctx, path, fingerprint); err != nil {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
+		if KindOf(path) == Registry {
+			return Result{}, ErrRule
+		}
+		was, err := s.past(ctx, path, fingerprint, before.upTo)
+		if err != nil {
 			return Result{}, err
+		}
+		if !was.held && !before.held {
+			return Result{}, ErrNotFound
+		}
+		if !was.seen {
+			was = before
 		}
 		copied, err := s.locked.Read(ctx, copyKey(fingerprint))
 		if errors.Is(err, storage.ErrNotFound) {
@@ -802,15 +1074,60 @@ func (s *Space) Restore(ctx context.Context, op Op, path, fingerprint string) (R
 		if err != nil {
 			return Result{}, err
 		}
-		base := ""
-		if cur, exists, err := s.exists(ctx, path); err != nil {
+		cur, exists, err := s.exists(ctx, path)
+		if err != nil {
 			return Result{}, err
-		} else if exists {
-			base = cur.Fingerprint
 		}
-		fp, err := s.put(ctx, op, path, string(copied.Data), base, nil)
-		return Result{Path: path, Fingerprint: fp}, err
+		return s.put(ctx, op, write{path: path, text: string(copied.Data), base: cur.Fingerprint, mutate: func(st *Stamp) {
+			switch {
+			case exists:
+			case was.stamp != nil:
+				// A deleted file comes back under the rule it had.
+				carry(st, *was.stamp)
+			case was.curated:
+				st.Kind = Curated
+			}
+		}})
 	})
+}
+
+// past is what the audit chain knows about one path.
+type past struct {
+	// upTo is the newest write in the space when the walk began.
+	upTo uint64
+	// seen is true when the walk met the path, and held when the path had
+	// the fingerprint asked for.
+	seen, held bool
+	// stamp is the one in the path's newest record, if it carries one.
+	stamp *Stamp
+	// curated is true when the curator's own tool made the newest write.
+	curated bool
+}
+
+// past walks the writes after a sequence number, newest first.
+func (s *Space) past(ctx context.Context, path, fingerprint string, after uint64) (past, error) {
+	p := past{upTo: s.chain.LastWrite()}
+	wrote := false
+	err := s.chain.Writes(ctx, after, func(r audit.Record) bool {
+		if r.Path != path || r.Event == "supersede" && r.Commit == nil {
+			return true
+		}
+		if !p.seen {
+			p.seen = true
+			var c commit
+			if r.Commit != nil && json.Unmarshal(r.Commit, &c) == nil {
+				p.stamp = c.Stamp
+			}
+		}
+		if r.Event == "write" {
+			if !wrote {
+				wrote, p.curated = true, r.Tool == "curate_page"
+			}
+			p.held = p.held || r.NewFP == fingerprint
+		}
+		return !p.held
+	})
+	return p, err
 }
 
 // CheckRestore reports whether Restore would accept a request.
@@ -818,16 +1135,14 @@ func (s *Space) CheckRestore(ctx context.Context, path, fingerprint string) erro
 	if KindOf(path) == Registry {
 		return ErrRule
 	}
-	history, err := s.History(ctx, path)
+	p, err := s.past(ctx, path, fingerprint, 0)
 	if err != nil {
 		return err
 	}
-	for _, c := range history {
-		if fingerprint != "" && c.Fingerprint == fingerprint {
-			return nil
-		}
+	if !p.held {
+		return ErrNotFound
 	}
-	return ErrNotFound
+	return nil
 }
 
 // Purge deletes a file from trash for good. The audit chain keeps the
@@ -835,7 +1150,7 @@ func (s *Space) CheckRestore(ctx context.Context, path, fingerprint string) erro
 func (s *Space) Purge(ctx context.Context, op Op, path string) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.once(ctx, op, func() (Result, error) {
+	return s.once(ctx, op, func(ctx context.Context) (Result, error) {
 		if KindOf(path) != Trash {
 			return Result{}, fmt.Errorf("%w: only a file under trash/ can be purged", ErrInvalid)
 		}
@@ -843,18 +1158,16 @@ func (s *Space) Purge(ctx context.Context, op Op, path string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		if err := s.remove(ctx, op, path, cur.Fingerprint); err != nil {
-			return Result{}, err
-		}
-		return Result{Path: path}, nil
+		res := Result{Path: path}
+		return res, s.remove(ctx, op, cur, res)
 	})
 }
 
 // History returns the writes to one path, oldest first.
 func (s *Space) History(ctx context.Context, path string) ([]Change, error) {
 	var out []Change
-	err := s.chain.Backwards(ctx, func(r audit.Record) bool {
-		if r.Path == path && r.Outcome == "ok" && (r.Event == "write" || r.Event == "remove") {
+	err := s.chain.Writes(ctx, 0, func(r audit.Record) bool {
+		if r.Path == path && r.Event != "supersede" {
 			out = append(out, Change{Path: r.Path, Alias: r.Alias, Time: r.Time, Fingerprint: r.NewFP, Event: r.Event})
 		}
 		return true
@@ -870,11 +1183,14 @@ func (s *Space) History(ctx context.Context, path string) ([]Change, error) {
 func (s *Space) ChangesSince(ctx context.Context, since time.Time) ([]Change, error) {
 	seen := make(map[string]bool)
 	var out []Change
-	err := s.chain.Backwards(ctx, func(r audit.Record) bool {
+	// Writes are stamped in the order they land, so the first one that is
+	// too old ends the walk. A read is stamped when its call began, and can
+	// be older than a write before it.
+	err := s.chain.Writes(ctx, 0, func(r audit.Record) bool {
 		if !r.Time.After(since) {
 			return false
 		}
-		if r.Outcome == "ok" && (r.Event == "write" || r.Event == "remove") && !seen[r.Path] {
+		if r.Event != "supersede" && !seen[r.Path] {
 			seen[r.Path] = true
 			out = append(out, Change{Path: r.Path, Alias: r.Alias, Time: r.Time, Fingerprint: r.NewFP, Event: r.Event})
 		}
@@ -897,41 +1213,4 @@ func (s *Space) List(ctx context.Context, prefix, cursor string, limit int) (pat
 		paths = append(paths, strings.TrimPrefix(k, "files/"))
 	}
 	return paths, page.Next, nil
-}
-
-// Claim is a live notice that an agent is working on something.
-type Claim struct {
-	Path    string
-	Alias   string
-	Subject string
-	Expires time.Time
-}
-
-// Claims returns a project's claims that have not expired or been
-// superseded. A claim is advisory.
-func (s *Space) Claims(ctx context.Context, project string) ([]Claim, error) {
-	now := s.now()
-	var out []Claim
-	cursor := ""
-	for {
-		paths, next, err := s.List(ctx, "projects/"+project+"/claims/", cursor, 1000)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range paths {
-			doc, err := s.Read(ctx, p)
-			if err != nil {
-				return nil, err
-			}
-			st := doc.Stamp
-			if st.SupersededBy != "" || st.Expires == nil || !st.Expires.After(now) {
-				continue
-			}
-			out = append(out, Claim{Path: p, Alias: st.CreatedBy, Subject: oneLine(doc.Text), Expires: *st.Expires})
-		}
-		if next == "" {
-			return out, nil
-		}
-		cursor = next
-	}
 }

@@ -275,11 +275,11 @@ func TestClaimsAndSupersededDecisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claims, _ := f.space.Claims(ctx, "garden"); len(claims) != 1 || claims[0].Alias != "writer" || claims[0].Subject != "digging bed 2" {
+	if claims, _, _ := f.space.Claims(ctx, "garden"); len(claims) != 1 || claims[0].Alias != "writer" || claims[0].Subject != "digging bed 2" {
 		t.Errorf("claims = %+v", claims)
 	}
 	f.clock = f.clock.Add(2 * time.Hour)
-	if claims, _ := f.space.Claims(ctx, "garden"); len(claims) != 0 {
+	if claims, _, _ := f.space.Claims(ctx, "garden"); len(claims) != 0 {
 		t.Errorf("an expired claim is still live: %+v", claims)
 	}
 	_ = claim

@@ -90,6 +90,25 @@ func ProjectOf(path string) string {
 	return slug
 }
 
+// Origin returns the path a file in trash had before it was deleted, and any
+// other path unchanged.
+func Origin(path string) string {
+	for strings.HasPrefix(path, "trash/") {
+		path = strings.TrimPrefix(path, "trash/")
+	}
+	return path
+}
+
+// EntryDir returns the folder an entry lands in, and false for an unknown
+// type. The hub checks a caller's access on this folder.
+func EntryDir(project, entryType string) (string, bool) {
+	folder, ok := entryFolder[entryType]
+	if project == "" {
+		return "inbox/", ok
+	}
+	return "projects/" + project + "/" + folder + "/", ok
+}
+
 var entryFolders = map[string]bool{"notes": true, "decisions": true, "sessions": true, "claims": true}
 
 // KindOf returns the kind a path has by its place in the layout. A stored
