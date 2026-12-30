@@ -5,16 +5,8 @@ package identity
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
-)
-
-// Tier is the level a credential acts at.
-type Tier string
-
-const (
-	Reader  Tier = "reader"
-	Writer  Tier = "writer"
-	Curator Tier = "curator"
 )
 
 // Access is what a grant allows. Write includes read.
@@ -44,19 +36,23 @@ type Grant struct {
 	Access Access `json:"access"`
 }
 
-// Credential is one agent, optionally on one device, in one tier.
+// Credential is one entry of an agent, optionally on one device. Its grants
+// are all the access it has, unless it is a curator.
 //
-// Vendor, Model, Client and Device are registry fields. They are reachable
-// only through the admin path and never appear in an MCP response.
+// Vendor, Model, Client and Device are registry fields, and so are the
+// earlier names. They never appear in an MCP response.
 type Credential struct {
-	ID     string  `json:"id"`
-	Alias  string  `json:"alias"`
-	Tier   Tier    `json:"tier"`
-	Grants []Grant `json:"grants"`
-	Device string  `json:"device,omitempty"`
-	Vendor string  `json:"vendor,omitempty"`
-	Model  string  `json:"model,omitempty"`
-	Client string  `json:"client,omitempty"`
+	ID    string `json:"id"`
+	Alias string `json:"alias"`
+	// Former lists the names the entry had before, oldest first.
+	Former []string `json:"former,omitempty"`
+	// Curator means full access to every space, and no grants.
+	Curator bool    `json:"curator,omitempty"`
+	Grants  []Grant `json:"grants"`
+	Device  string  `json:"device,omitempty"`
+	Vendor  string  `json:"vendor,omitempty"`
+	Model   string  `json:"model,omitempty"`
+	Client  string  `json:"client,omitempty"`
 	// SignIn means a client binds to the credential through a browser
 	// sign-in. Such a credential has no bearer token of its own.
 	SignIn    bool      `json:"sign_in,omitempty"`
@@ -70,11 +66,15 @@ type Credential struct {
 }
 
 // Caller is what the rest of the hub knows about an authenticated request.
-// It carries the alias and nothing from the registry.
+// Device and App are for the hub's logs, its audit chain and the owner's
+// pages. They never appear in an MCP response or an alert.
 type Caller struct {
 	CredentialID string
 	Alias        string
-	Tier         Tier
+	Curator      bool
+	Device       string
+	// App is what the program that called says it is. It decides nothing.
+	App string
 	// Expires is when the credential or its sign-in stops working, or zero.
 	Expires time.Time
 }
@@ -89,6 +89,7 @@ type GrantHolder struct {
 type Connection struct {
 	CredentialID string    `json:"credential"`
 	Alias        string    `json:"alias"`
+	Device       string    `json:"device,omitempty"`
 	Address      string    `json:"address"`
 	ClientName   string    `json:"client_name,omitempty"`
 	FirstSeen    time.Time `json:"first_seen"`
@@ -97,13 +98,13 @@ type Connection struct {
 
 // EnrolRequest describes a credential to create.
 type EnrolRequest struct {
-	Alias  string
-	Tier   Tier
-	Grants []Grant
-	Device string
-	Vendor string
-	Model  string
-	Client string
+	Alias   string
+	Curator bool
+	Grants  []Grant
+	Device  string
+	Vendor  string
+	Model   string
+	Client  string
 	// SignIn issues no bearer token. A client binds by signing in.
 	SignIn bool
 }
@@ -115,8 +116,6 @@ var (
 	ErrRevoked = errors.New("identity: credential revoked")
 	// ErrExpired means the credential's sign-in has run out.
 	ErrExpired = errors.New("identity: credential expired")
-	// ErrDeniedTier means the caller's tier does not allow the action.
-	ErrDeniedTier = errors.New("identity: denied for tier")
 	// ErrDeniedScope means no grant gives the caller the access it needs.
 	ErrDeniedScope = errors.New("identity: denied for scope")
 	// ErrInvalid means an enrolment or grant breaks a rule.
@@ -131,9 +130,16 @@ type Service interface {
 	// Authenticate resolves a bearer token to a caller. Beside ErrRevoked and
 	// ErrExpired it names the caller, for the record and the alert only.
 	Authenticate(ctx context.Context, token string) (Caller, error)
-	// Authorise checks tier and scope for one call. Path is relative to the
+	// Authorise checks the caller's access for one call. Path is relative to the
 	// space, and empty for the space itself.
 	Authorise(ctx context.Context, c Caller, space, path string, need Access) error
+	// Reaches reports whether the caller can read anything at a prefix or
+	// below it. The empty prefix asks about the whole space.
+	Reaches(ctx context.Context, c Caller, space, prefix string) bool
+	// Extent says how much of a space the caller can use: "read" or "write"
+	// for all of it, "partial" when that differs by folder or file, and ""
+	// when it can read nothing there.
+	Extent(ctx context.Context, c Caller, space string) string
 	// Observe records that a credential was used from an address.
 	Observe(ctx context.Context, c Caller, address, clientName string)
 	// Connections lists what has connected.
@@ -147,7 +153,61 @@ type Service interface {
 
 // Resolve returns the access a set of grants gives on a path in a space.
 // The most specific matching grant wins, and no grant means no access.
+//
+// A deleted file moves to trash/ with its old path behind it. It needs the
+// access of that old path too, or a delete would open what a grant closed.
 func Resolve(grants []Grant, space, path string) Access {
+	access := mostSpecific(grants, space, path)
+	for origin, ok := strings.CutPrefix(path, "trash/"); ok; origin, ok = strings.CutPrefix(origin, "trash/") {
+		access = min(access, mostSpecific(grants, space, origin))
+	}
+	return access
+}
+
+// Reaches reports whether a set of grants can read anything at a prefix or
+// below it. The empty prefix asks about the whole space.
+//
+// Access changes only where a grant names a path, so it is enough to ask
+// about the prefix and each such path below it. Under a trash prefix that
+// path is the granted one, moved to the same trash.
+func Reaches(grants []Grant, space, prefix string) bool {
+	if Resolve(grants, space, prefix) >= Read {
+		return true
+	}
+	trash := strings.TrimSuffix(prefix, origin(prefix))
+	for _, g := range grants {
+		path := trash + origin(g.Path)
+		if g.Space == space && strings.HasPrefix(path, prefix) && Resolve(grants, space, path) >= Read {
+			return true
+		}
+	}
+	return false
+}
+
+// Extent says how much of a space a set of grants opens. An exception makes
+// it partial, whichever way it goes, and the answer does not say which.
+func Extent(grants []Grant, space string) string {
+	if !Reaches(grants, space, "") {
+		return ""
+	}
+	whole := Resolve(grants, space, "")
+	for _, g := range grants {
+		if g.Space == space && g.Access != whole {
+			return "partial"
+		}
+	}
+	return whole.String()
+}
+
+// origin returns a path without the trash/ in front of it.
+func origin(path string) string {
+	for strings.HasPrefix(path, "trash/") {
+		path = strings.TrimPrefix(path, "trash/")
+	}
+	return path
+}
+
+func mostSpecific(grants []Grant, space, path string) Access {
 	best := -1
 	access := None
 	for _, g := range grants {

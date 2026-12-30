@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
@@ -25,6 +27,9 @@ const (
 // OwnerAlias stamps what the owner does through hubctl. No agent may hold
 // it.
 const OwnerAlias = "owner"
+
+// maxDevice is how long a device label can be.
+const maxDevice = 60
 
 var aliasPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
@@ -88,11 +93,11 @@ func (r *Registry) Load(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	err := eachJSON(ctx, r.store, credentialPrefix, func(data []byte) error {
-		var c Credential
-		if err := json.Unmarshal(data, &c); err != nil {
+		c, err := parseCredential(data)
+		if err != nil {
 			return err
 		}
-		r.credentials[c.ID] = &c
+		r.credentials[c.ID] = c
 		return nil
 	})
 	if err != nil {
@@ -112,6 +117,27 @@ func (r *Registry) Load(ctx context.Context) error {
 		return fmt.Errorf("identity: load connections: %w", err)
 	}
 	return nil
+}
+
+// parseCredential reads a stored credential. An earlier hub gave each one a
+// tier. A reader could write nowhere, so its grants stop at read.
+func parseCredential(data []byte) (*Credential, error) {
+	var c struct {
+		Credential
+		Tier string `json:"tier"`
+	}
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, err
+	}
+	switch c.Tier {
+	case "curator":
+		c.Curator = true
+	case "reader":
+		for i := range c.Grants {
+			c.Grants[i].Access = min(c.Grants[i].Access, Read)
+		}
+	}
+	return &c.Credential, nil
 }
 
 // Flush saves the connections seen since the last call. Observe runs on
@@ -159,8 +185,7 @@ func hashToken(token string) string {
 }
 
 // CheckEnrol reports whether Enrol would accept a request, and changes
-// nothing. A reader's grants stop at read, and only one live credential
-// holds an alias and device pair.
+// nothing. Only one live credential holds an alias and device pair.
 func (r *Registry) CheckEnrol(req EnrolRequest) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -168,37 +193,39 @@ func (r *Registry) CheckEnrol(req EnrolRequest) error {
 }
 
 func (r *Registry) checkEnrol(req EnrolRequest) error {
-	if !aliasPattern.MatchString(req.Alias) {
-		return fmt.Errorf("%w: alias must match %s", ErrInvalid, aliasPattern)
-	}
-	if req.Alias == OwnerAlias {
-		return fmt.Errorf("%w: the alias %q is reserved for you", ErrInvalid, OwnerAlias)
-	}
-	switch req.Tier {
-	case Reader, Writer, Curator:
-	default:
-		return fmt.Errorf("%w: unknown tier %q", ErrInvalid, req.Tier)
-	}
 	for _, g := range req.Grants {
-		if err := checkGrant(req.Tier, g); err != nil {
+		if err := checkGrant(req.Curator, g); err != nil {
 			return err
 		}
 	}
+	return r.checkLabels("", req.Alias, req.Device)
+}
+
+// checkLabels reports whether the credential with an ID, or a new one, can
+// have an alias and device. The caller holds the lock.
+func (r *Registry) checkLabels(id, alias, device string) error {
+	if !aliasPattern.MatchString(alias) {
+		return fmt.Errorf("%w: alias must match %s", ErrInvalid, aliasPattern)
+	}
+	if alias == OwnerAlias {
+		return fmt.Errorf("%w: the alias %q is reserved for you", ErrInvalid, OwnerAlias)
+	}
+	if len(device) > maxDevice || device != strings.TrimSpace(device) || strings.ContainsFunc(device, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		return fmt.Errorf("%w: a device is a label of up to %d plain characters", ErrInvalid, maxDevice)
+	}
 	for _, c := range r.credentials {
-		if r.live(c) && c.Alias == req.Alias && c.Device == req.Device {
-			return fmt.Errorf("%w: a credential for this alias and device exists", ErrInvalid)
+		if c.ID != id && r.live(c) && c.Alias == alias && c.Device == device {
+			return fmt.Errorf("%w: a credential for this alias and device exists (%s)", ErrInvalid, c.ID)
 		}
 	}
 	return nil
 }
 
-func checkGrant(tier Tier, g Grant) error {
+func checkGrant(curator bool, g Grant) error {
 	switch {
 	case g.Space == "":
 		return fmt.Errorf("%w: a grant needs a space", ErrInvalid)
-	case tier == Reader && g.Access > Read:
-		return fmt.Errorf("%w: a reader cannot hold write", ErrInvalid)
-	case tier == Curator:
+	case curator:
 		return fmt.Errorf("%w: the curator has full access and takes no grants", ErrInvalid)
 	}
 	return nil
@@ -227,7 +254,7 @@ func (r *Registry) Enrol(ctx context.Context, req EnrolRequest) (Credential, str
 	cred := Credential{
 		ID:        id,
 		Alias:     req.Alias,
-		Tier:      req.Tier,
+		Curator:   req.Curator,
 		Grants:    append([]Grant(nil), req.Grants...),
 		Device:    req.Device,
 		Vendor:    req.Vendor,
@@ -237,7 +264,7 @@ func (r *Registry) Enrol(ctx context.Context, req EnrolRequest) (Credential, str
 		TokenHash: hash,
 		Issued:    r.now().UTC(),
 	}
-	if req.Tier == Curator && !req.SignIn {
+	if req.Curator && !req.SignIn {
 		ttl := r.CuratorTTL
 		if ttl <= 0 {
 			ttl = time.Hour
@@ -262,7 +289,13 @@ func (r *Registry) save(ctx context.Context, c *Credential, cond storage.Conditi
 	if err != nil {
 		return err
 	}
-	if _, err := r.store.Write(ctx, credentialPrefix+c.ID+".json", data, cond); err != nil {
+	key := credentialPrefix + c.ID + ".json"
+	if cond.IsIfAbsent() {
+		err = storage.Create(ctx, r.store, key, data)
+	} else {
+		_, err = r.store.Write(ctx, key, data, cond)
+	}
+	if err != nil {
 		return fmt.Errorf("identity: save credential: %w", err)
 	}
 	return nil
@@ -284,12 +317,18 @@ func (r *Registry) Authenticate(_ context.Context, token string) (Caller, error)
 		return Caller{}, ErrUnauthenticated
 	}
 	if c.Revoked {
-		return Caller{CredentialID: c.ID, Alias: c.Alias}, ErrRevoked
+		return c.caller(), ErrRevoked
 	}
 	if !c.Expires.IsZero() && !r.now().Before(c.Expires) {
-		return Caller{CredentialID: c.ID, Alias: c.Alias}, ErrExpired
+		return c.caller(), ErrExpired
 	}
-	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier, Expires: c.Expires}, nil
+	caller := c.caller()
+	caller.Expires = c.Expires
+	return caller, nil
+}
+
+func (c *Credential) caller() Caller {
+	return Caller{CredentialID: c.ID, Alias: c.Alias, Curator: c.Curator, Device: c.Device}
 }
 
 // SignInCaller resolves a credential that a client signed in to.
@@ -303,9 +342,9 @@ func (r *Registry) SignInCaller(credentialID string) (Caller, error) {
 	case c.Revoked:
 		// The caller is named beside the error, so an alert can say whose
 		// credential it was.
-		return Caller{CredentialID: c.ID, Alias: c.Alias}, ErrRevoked
+		return c.caller(), ErrRevoked
 	}
-	return Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier}, nil
+	return c.caller(), nil
 }
 
 // SignInChoices lists the live credentials a client can bind to. The curator
@@ -313,14 +352,14 @@ func (r *Registry) SignInCaller(credentialID string) (Caller, error) {
 func (r *Registry) SignInChoices(curator bool) []Caller {
 	var out []Caller
 	for _, c := range r.Credentials() {
-		if c.SignIn && !c.Revoked && (c.Tier == Curator) == curator {
-			out = append(out, Caller{CredentialID: c.ID, Alias: c.Alias, Tier: c.Tier})
+		if c.SignIn && !c.Revoked && c.Curator == curator {
+			out = append(out, c.caller())
 		}
 	}
 	return out
 }
 
-// Authorise checks the caller's tier and grants as they stand now, so a
+// Authorise checks the caller's grants as they stand now, so a
 // change to a credential applies to its next request.
 func (r *Registry) Authorise(_ context.Context, caller Caller, space, path string, need Access) error {
 	r.mu.RLock()
@@ -332,16 +371,35 @@ func (r *Registry) Authorise(_ context.Context, caller Caller, space, path strin
 	if !c.Expires.IsZero() && !r.now().Before(c.Expires) {
 		return ErrExpired
 	}
-	if c.Tier == Curator {
+	if c.Curator {
 		return nil
-	}
-	if need == Write && c.Tier == Reader {
-		return ErrDeniedTier
 	}
 	if Resolve(c.Grants, space, path) < need {
 		return ErrDeniedScope
 	}
 	return nil
+}
+
+// Reaches asks Authorise's question of everything under a prefix at once.
+func (r *Registry) Reaches(_ context.Context, caller Caller, space, prefix string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	c, ok := r.credentials[caller.CredentialID]
+	return ok && r.live(c) && (c.Curator || Reaches(c.Grants, space, prefix))
+}
+
+// Extent answers for the caller's grants as they stand now.
+func (r *Registry) Extent(_ context.Context, caller Caller, space string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	c, ok := r.credentials[caller.CredentialID]
+	switch {
+	case !ok || !r.live(c):
+		return ""
+	case c.Curator:
+		return Write.String()
+	}
+	return Extent(c.Grants, space)
 }
 
 // Observe records the use of a credential from an address.
@@ -371,6 +429,7 @@ func (r *Registry) Credentials() []Credential {
 		v := *c
 		v.TokenHash = ""
 		v.Grants = append([]Grant{}, c.Grants...)
+		v.Former = append([]string(nil), c.Former...)
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -414,7 +473,7 @@ func (r *Registry) CheckGrant(credentialID string, g Grant) error {
 	if !ok || !r.live(c) {
 		return fmt.Errorf("%w: no such live credential", ErrInvalid)
 	}
-	return checkGrant(c.Tier, g)
+	return checkGrant(c.Curator, g)
 }
 
 // SetGrant adds a grant, or replaces the one on the same space and path. It
@@ -436,7 +495,7 @@ func (r *Registry) changeGrants(ctx context.Context, credentialID string, g Gran
 		return fmt.Errorf("%w: no such live credential", ErrInvalid)
 	}
 	if set {
-		if err := checkGrant(c.Tier, g); err != nil {
+		if err := checkGrant(c.Curator, g); err != nil {
 			return err
 		}
 	}
@@ -462,13 +521,87 @@ func (r *Registry) changeGrants(ctx context.Context, credentialID string, g Gran
 	return nil
 }
 
-// Connections lists observed connections, most recent first.
+// Holding counts the credentials that have a grant in a space. A revoked one
+// does not count.
+func (r *Registry) Holding(space string) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.holding(space))
+}
+
+func (r *Registry) holding(space string) []*Credential {
+	var out []*Credential
+	for _, c := range r.credentials {
+		if !c.Revoked && slices.ContainsFunc(c.Grants, func(g Grant) bool { return g.Space == space }) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// ClearSpace takes away every grant in a space. After a failure, call it
+// again for the rest.
+func (r *Registry) ClearSpace(ctx context.Context, space string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.holding(space) {
+		changed := *c
+		changed.Grants = slices.DeleteFunc(slices.Clone(c.Grants), func(g Grant) bool { return g.Space == space })
+		if err := r.save(ctx, &changed, storage.Always()); err != nil {
+			return err
+		}
+		r.credentials[c.ID] = &changed
+	}
+	return nil
+}
+
+// CheckRelabel reports whether Relabel would accept an alias and device.
+func (r *Registry) CheckRelabel(credentialID, alias, device string) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if c, ok := r.credentials[credentialID]; !ok || !r.live(c) {
+		return fmt.Errorf("%w: no such live credential", ErrInvalid)
+	}
+	return r.checkLabels(credentialID, alias, device)
+}
+
+// Relabel changes what a credential is called and where it runs. Its access
+// stays, and so does the name on everything it wrote before.
+func (r *Registry) Relabel(ctx context.Context, credentialID, alias, device string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.credentials[credentialID]
+	if !ok || !r.live(c) {
+		return fmt.Errorf("%w: no such live credential", ErrInvalid)
+	}
+	if err := r.checkLabels(credentialID, alias, device); err != nil {
+		return err
+	}
+	changed := *c
+	if alias != c.Alias {
+		changed.Former = slices.DeleteFunc(slices.Clone(c.Former), func(name string) bool { return name == alias || name == c.Alias })
+		changed.Former = append(changed.Former, c.Alias)
+	}
+	changed.Alias, changed.Device = alias, device
+	if err := r.save(ctx, &changed, storage.Always()); err != nil {
+		return err
+	}
+	r.credentials[credentialID] = &changed
+	return nil
+}
+
+// Connections lists observed connections, most recent first, under the names
+// their credentials have now.
 func (r *Registry) Connections(context.Context) []Connection {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]Connection, 0, len(r.connections))
 	for _, c := range r.connections {
-		out = append(out, *c)
+		v := *c
+		if cred, ok := r.credentials[c.CredentialID]; ok {
+			v.Alias, v.Device = cred.Alias, cred.Device
+		}
+		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen.After(out[j].LastSeen) })
 	return out
