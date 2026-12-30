@@ -8,11 +8,11 @@ The hub answers calls. It never wakes or runs an agent.
 
 Early. The notebook works end to end against every storage adapter:
 
-- Seven agent tools: `check_in`, `checkpoint`, `read`, `list`, `sessions`, `add_entry` and `edit_page`.
+- Eight agent tools: `spaces`, `check_in`, `checkpoint`, `read`, `list`, `sessions`, `add_entry` and `edit_page`.
 - A curator endpoint with five more: `curate_page`, `move`, `set_project_state`, `history` and `restore`.
-- Bearer-token credentials in three tiers, with grants on a space, a folder or a file.
+- Named agents, each with its own access to every space: none, read or write, with exceptions for a folder or a file.
 - An audit chain per space, a content copy of every accepted write, and a start-up reconcile.
-- `hubctl`, which sets up an instance and administers it.
+- `hubctl`, which sets up an instance and administers it, and a local page for the everyday part.
 
 Releases are not built yet. `hubctl` provisions Cloudflare R2 only so far.
 
@@ -37,14 +37,82 @@ go build -o hubctl ./cmd/hubctl
 ./hubctl provision
 ./hubctl check-store
 ./hubctl install --binary ./hub --start
-./hubctl enrol --alias my-agent --tier writer --grant write:home
+./hubctl enrol --alias my-agent --grant write:home
 ```
 
-`provision` reads an admin token from `CLOUDFLARE_API_TOKEN`, or from standard input with `--admin-token-stdin`, which hides what you type. The token needs the permissions Workers R2 Storage Write and Account API Tokens Write. It is used once and never saved. The hub itself runs on one key per bucket, which can reach objects in that bucket and nothing else.
+`provision` reads an admin token from `CLOUDFLARE_API_TOKEN`, or from standard input with `--admin-token-stdin`, which hides what you type. The token needs two account permissions, which the dashboard lists as Workers R2 Storage: Edit and Account API Tokens: Edit. It is used once and never saved. The hub itself runs on one key per bucket, which can reach objects in that bucket and nothing else.
 
 To create the buckets with Terraform, run `hubctl provision --terraform`, then load each key with `hubctl storage-key`.
 
 `hubctl help` lists every command and the exit codes. The admin commands reach the running hub over a Unix socket in the config directory, which only its owner can open.
+
+## Add a space
+
+```
+./hubctl space add --name garden
+./hubctl check-store --space garden
+./hubctl space describe --name garden --text "Beds, seeds and the watering plan"
+```
+
+`space add` creates the bucket, its locks and its key, and leaves the other spaces' buckets alone. It needs the same admin token as `provision`. The hub serves the space after a restart. A hosted hub needs `hubctl cloudflare` and a deploy instead. No agent can use a new space until you grant it.
+
+### Add and close spaces while the hub runs
+
+Make a few empty buckets once, with the same admin token, then restart the hub (or run `hubctl cloudflare` and deploy):
+
+```
+./hubctl space spares --add 5
+```
+
+From then on, the running hub can turn a spare into a space. That needs no admin token and no restart, so it also works from the page:
+
+```
+./hubctl space use --name garden --text "Beds, seeds and the watering plan"
+./hubctl space close --name garden
+./hubctl space reopen --name garden
+```
+
+Each space still has a bucket and a key of its own. `space close` stops serving a space at once, takes away all access to it and keeps its files. A reopened space has its files and no access for anyone. The hub keeps at least one space open, never puts a new space in a bucket that holds files, and never reuses the bucket of a closed space.
+
+To delete a closed space for good, follow the steps under its name on the page. In short: in Cloudflare, remove the bucket's lock rules, empty the bucket, delete it and delete its API token. Then take its entry out of `hub.json`, under `spaces` or `spares`, and restart or deploy. The hub needs at least one entry under `spaces`. Until the entry is out, `verify-log` and `check-store` report the missing bucket.
+
+`check-store` and `verify-log` know a spare by its credential's name, such as `spare-1`, also after it became a space. Do not give `space add` the name of a space that came from a spare: the hub would refuse to start.
+
+An agent calls `spaces` to see the ones it can use, with your description and whether it can read or write there. The answer is `partial` when that differs by folder or file. A space it cannot use is not mentioned.
+
+## Change what an agent can do
+
+An agent is a name you choose. It has one credential for each way it connects, optionally on a named device, and each credential has its own access. `hubctl credentials` lists them. A change applies to the credential's next request, with no new token.
+
+```
+./hubctl enrol --alias my-agent --device laptop --grant read:home --grant write:home:projects/garden/
+./hubctl grant --credential <id> --set none:home:projects/tax/
+./hubctl rename --agent my-agent --to helper
+./hubctl device --credential <id> --set tower
+./hubctl apps
+./hubctl disconnect --app <app-id>
+./hubctl access --credential <id> --space home --path projects/tax/
+./hubctl revoke --credential <id>
+```
+
+The most specific grant wins, and no grant means no access. Notes already written keep the name an agent had then. Renaming an agent to the name of another joins the two, as long as their devices differ. `disconnect` ends the sign-in of one app, and `revoke` ends a credential for good.
+
+The device, and what the program calls itself, appear in `hubctl`, the hub's log and the audit chain. The page where you allow a client shows the device too. Agents and alerts see neither.
+
+## Manage agents on a page
+
+```
+./hubctl ui
+./hubctl ui --config <dir> --cloudflare deploy/cloudflare
+```
+
+This opens a page on your own computer that shows each agent with its credentials, access, connected apps and last use, and each space with its description. You can add a space from a spare bucket, close one and reopen it. You can add a credential there, rename an agent, change a device or access, disconnect an app, revoke a credential, and check what one may do at a path. Every change shows what it will do before you agree. A new token is shown once. Making spare buckets, creating a curator, restoring, purging and pausing stay in `hubctl`.
+
+The page is served on `127.0.0.1` only. The link works once, for one browser tab, and the page closes after 15 minutes without use. The page calls one of those credentials an entry.
+
+To reach the page from another device, put a tunnel with a sign-in in front of it, and name both ends: `--public-url https://page.example.org --listen 127.0.0.1:8790`. Do not publish it without a sign-in: until the link is used, anyone who has it can open the page. `--idle` keeps the page up for longer, to 8 hours at most.
+
+The second form is for a hub on Cloudflare. It wakes the hub, then sends each command through `cf containers ssh` with your Cloudflare login, so it needs `npm ci` in that directory first. The hub has to run a version that has this page.
 
 ## Host it on Cloudflare
 
@@ -102,7 +170,7 @@ The first command reads the bot's token from standard input, hides what you type
 | `lease_conflict` | A second hub found the lease taken, or a hub lost it |
 | `name_flagged` | A write contains one of `flag_words` |
 
-The first alert of a kind arrives at once. Repeats within ten minutes arrive as one count. Messages pass through Telegram's servers. They carry aliases, spaces and paths, and leave out where an enrolled agent runs and what it runs on.
+The first alert of a kind arrives at once. Repeats within ten minutes arrive as one count. Messages pass through Telegram's servers. They carry aliases, spaces and paths, and leave out where an enrolled agent runs and what it runs on. Delivery is tested against a stand-in for Telegram and has not been confirmed with the live service yet.
 
 A credential that passes its limit gets a 429 until the next minute. The numbers are in the `limits` section of `hub.json`. When refused requests come in a flood, the log has a line for each, and the audit chain has the first ones and a count of the rest.
 
@@ -114,7 +182,7 @@ The hub needs a public HTTPS address from a tunnel or a proxy. On GitHub, create
 
 ```
 ./hubctl sign-in --public-url https://hub.example.org --github-client-id <client-id> --github-user-id <number>
-./hubctl enrol --alias my-chat --tier writer --grant write:home --sign-in
+./hubctl enrol --alias my-chat --grant write:home --sign-in
 ```
 
 `sign-in` reads the app's client secret from standard input and hides what you type. Restart the hub to apply the change.
@@ -127,7 +195,7 @@ Behind a tunnel, set `client_address_header` in `hub.json` to the header that ca
 | Which clients | Those with a client metadata document, and those you add with `--client`. A client can register itself only after `--registration on` |
 | How long it lasts | An access token lasts an hour. The sign-in lasts until 30 days pass without a refresh |
 | The curator | Signs in at `/curator/mcp` only, for one hour, with no refresh |
-| How to end it | `hubctl revoke`. The client's next request is refused |
+| How to end it | `hubctl disconnect` ends one client's sign-in, and `hubctl revoke` ends the credential. The next request is refused |
 
 ## Develop
 
@@ -171,6 +239,7 @@ Each adapter's test reads its target from environment variables and skips when t
 | `internal/provision` | Creates containers, locks and keys |
 | `internal/admin` | The admin commands a running hub answers |
 | `internal/ctl` | The `hubctl` command line |
+| `internal/ui` | The page that `hubctl ui` serves |
 | `internal/install` | Puts a hub binary and its unit in place |
 | `deploy/cloudflare` | The Worker and the image that host the hub on Cloudflare |
 
