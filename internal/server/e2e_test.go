@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,17 +26,19 @@ import (
 var registryValues = []string{"Acme Labs", "model-x9", "example-client", "test-laptop"}
 
 type fixture struct {
+	hub      *server.Hub
 	url      string
 	identity *identity.Registry
 	instance *memory.Store
 	home     *memory.Store
+	front    storage.Store // stands before instance when set
+	spares   map[string]storage.Store
 	alerts   *alert.Recorder
 	logs     *bytes.Buffer
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	ctx := context.Background()
 	f := &fixture{
 		instance: memory.New("instance"),
 		home:     memory.New("home"),
@@ -43,27 +46,51 @@ func newFixture(t *testing.T) *fixture {
 		logs:     &bytes.Buffer{},
 	}
 	f.identity = identity.NewRegistry(f.instance, nil)
-	hub, err := server.New(ctx, server.Options{
-		Version:   "test",
-		Identity:  f.identity,
-		Instance:  f.instance,
-		Spaces:    map[string]storage.Store{"home": f.home, "work": memory.New("work")},
-		Alerts:    f.alerts,
-		FlagWords: []string{"Acme Labs", "model-x9"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(hub.Handler())
-	t.Cleanup(ts.Close)
-	f.url = ts.URL
+	f.start(t)
 	return f
 }
 
-func (f *fixture) enrol(t *testing.T, alias string, tier identity.Tier, grants ...identity.Grant) string {
+// start runs a hub over the fixture's stores. A second call stands in for a
+// restart.
+func (f *fixture) start(t *testing.T) {
+	t.Helper()
+	if err := f.tryStart(); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(f.hub.Handler())
+	t.Cleanup(ts.Close)
+	f.url = ts.URL
+}
+
+func (f *fixture) tryStart() error {
+	var instance storage.Store = f.instance
+	if f.front != nil {
+		instance = f.front
+	}
+	hub, err := server.New(context.Background(), server.Options{
+		Logger:    slog.New(slog.NewJSONHandler(f.logs, nil)),
+		Version:   "test",
+		Identity:  f.identity,
+		Instance:  instance,
+		Spaces:    map[string]storage.Store{"home": f.home, "work": memory.New("work")},
+		Spares:    f.spares,
+		Alerts:    f.alerts,
+		FlagWords: []string{"Acme Labs", "model-x9"},
+	})
+	f.hub = hub
+	return err
+}
+
+// The two kinds of credential a test can enrol.
+const (
+	anAgent    = false
+	theCurator = true
+)
+
+func (f *fixture) enrol(t *testing.T, alias string, curator bool, grants ...identity.Grant) string {
 	t.Helper()
 	_, token, err := f.identity.Enrol(context.Background(), identity.EnrolRequest{
-		Alias: alias, Tier: tier, Grants: grants,
+		Alias: alias, Curator: curator, Grants: grants,
 		Vendor: registryValues[0], Model: registryValues[1], Client: registryValues[2], Device: registryValues[3],
 	})
 	if err != nil {
@@ -135,10 +162,10 @@ func resultJSON(t *testing.T, res *mcp.CallToolResult) string {
 func TestCheckInEndToEnd(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	if _, err := f.home.Write(ctx, "files/projects/index.md", []byte("- garden: the vegetable beds\n"), storage.IfAbsent()); err != nil {
+	if _, err := f.home.Write(ctx, "files/projects/index.md", []byte("# Projects\n\n- `garden` (active): Garden. The vegetable beds\n"), storage.IfAbsent()); err != nil {
 		t.Fatal(err)
 	}
-	token := f.enrol(t, "scribe", identity.Writer, identity.Grant{Space: "home", Access: identity.Write})
+	token := f.enrol(t, "scribe", anAgent, identity.Grant{Space: "home", Access: identity.Write})
 	cs := f.connect(t, token)
 
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "check_in", Arguments: map[string]any{
@@ -208,7 +235,7 @@ func TestInstructionsStandAlone(t *testing.T) {
 func TestDeniedAndMissingAnswerTheSame(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	token := f.enrol(t, "outsider", identity.Reader)
+	token := f.enrol(t, "outsider", anAgent)
 	cs := f.connect(t, token)
 
 	call := func(space string) string {
@@ -267,7 +294,7 @@ func TestNoCredentialGets401AndAnAlert(t *testing.T) {
 		{"missing", func(*testing.T, *fixture) string { return "" }, "missing"},
 		{"unknown", func(*testing.T, *fixture) string { return "hub_0000_nope" }, "unknown"},
 		{"revoked", func(t *testing.T, f *fixture) string {
-			cred, token, err := f.identity.Enrol(context.Background(), identity.EnrolRequest{Alias: "gone", Tier: identity.Writer})
+			cred, token, err := f.identity.Enrol(context.Background(), identity.EnrolRequest{Alias: "gone"})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -108,8 +108,8 @@ func (h *Hub) curatorSpace(ctx context.Context, c *call, handle, path string) (*
 	if err != nil {
 		return nil, err
 	}
-	if c.caller.Tier != identity.Curator {
-		c.outcome = "denied_tier"
+	if !c.caller.Curator {
+		c.outcome = "denied_scope"
 		return nil, errNotFound
 	}
 	return c.open(ctx, s.Space, path, identity.Write)
@@ -174,7 +174,7 @@ func (h *Hub) setProjectState(ctx context.Context, c *call, in SetProjectStateIn
 
 func (h *Hub) history(ctx context.Context, c *call, in HistoryInput) (HistoryOutput, error) {
 	path, err := notebook.Clean(in.Path)
-	if err != nil || c.caller.Tier != identity.Curator {
+	if err != nil || !c.caller.Curator {
 		c.outcome = "not_found"
 		return HistoryOutput{}, errNotFound
 	}

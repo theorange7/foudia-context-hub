@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -52,8 +53,7 @@ func addTool[In, Out any](h *Hub, srv *mcp.Server, endpoint string, tool *mcp.To
 			return nil, zero, errors.New("unauthenticated")
 		}
 		c := &call{h: h, tool: tool.Name, path: endpoint, caller: caller, start: h.opts.Now()}
-		client, _ := req.Extra.TokenInfo.Extra[extraClient].(string)
-		h.opts.Identity.Observe(ctx, caller, address, client)
+		h.opts.Identity.Observe(ctx, caller, address, caller.App)
 
 		out, err := fn(ctx, c, in)
 		if c.outcome == "" {
@@ -68,13 +68,15 @@ func addTool[In, Out any](h *Hub, srv *mcp.Server, endpoint string, tool *mcp.To
 			// on the space's chain when the space exists and on the
 			// instance chain otherwise.
 			chain, container := h.instance, "instance"
-			if sp, found := h.spaces[c.space]; found {
+			if sp, found := h.Space(c.space); found {
 				chain, container = sp.Chain(), c.space
 			}
 			if _, aerr := chain.Append(context.WithoutCancel(ctx), audit.Record{
 				Time:       c.start.UTC(),
 				Credential: caller.CredentialID,
 				Alias:      caller.Alias,
+				Device:     caller.Device,
+				App:        caller.App,
 				Session:    c.session,
 				Tool:       c.tool,
 				Path:       c.file,
@@ -98,6 +100,8 @@ func addTool[In, Out any](h *Hub, srv *mcp.Server, endpoint string, tool *mcp.To
 		h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "request",
 			slog.String("request_id", id),
 			slog.String("alias", caller.Alias),
+			slog.String("device", caller.Device),
+			slog.String("app", caller.App),
 			slog.String("endpoint", endpoint),
 			slog.String("tool", c.tool),
 			slog.String("space", c.space),
@@ -127,7 +131,7 @@ func (c *call) refuse(outcome, format string, args ...any) error {
 	return fmt.Errorf(format, args...)
 }
 
-// open checks tier and scope for a path in a space and returns the space.
+// open checks the caller's access to a path in a space and returns the space.
 // A denied path answers the same as a missing one.
 func (c *call) open(ctx context.Context, slug, path string, need identity.Access) (*notebook.Space, error) {
 	if !notebook.SlugPattern.MatchString(slug) {
@@ -137,12 +141,9 @@ func (c *call) open(ctx context.Context, slug, path string, need identity.Access
 	c.space, c.file = slug, path
 	if err := c.h.opts.Identity.Authorise(ctx, c.caller, slug, path, need); err != nil {
 		c.outcome = "denied_scope"
-		if errors.Is(err, identity.ErrDeniedTier) {
-			c.outcome = "denied_tier"
-		}
 		return nil, errNotFound
 	}
-	sp, ok := c.h.spaces[slug]
+	sp, ok := c.h.Space(slug)
 	if !ok {
 		c.outcome = "not_found"
 		return nil, errNotFound
@@ -155,6 +156,33 @@ func (c *call) open(ctx context.Context, slug, path string, need identity.Access
 
 func (c *call) canRead(ctx context.Context, slug, path string) bool {
 	return c.h.opts.Identity.Authorise(ctx, c.caller, slug, path, identity.Read) == nil
+}
+
+var registryLine = regexp.MustCompile("^- `([a-z0-9-]+)` \\(")
+
+// view returns a document as the caller may see it. The registry holds a
+// line for every project, so a line shows only to a caller who can read that
+// project. The notebook writes each project on one line that starts with its
+// slug, and a line of any other form is left out.
+func (c *call) view(ctx context.Context, doc notebook.Doc) notebook.Doc {
+	if doc.Path != notebook.RegistryPath {
+		return doc
+	}
+	var b strings.Builder
+	for line := range strings.Lines(doc.Text) {
+		m := registryLine.FindStringSubmatch(line)
+		if line == "\n" || line == "# Projects\n" || m != nil && c.canRead(ctx, c.space, projectPath(m[1])) {
+			b.WriteString(line)
+		}
+	}
+	if b.Len() == len(doc.Text) {
+		return doc
+	}
+	// The last change may have been to a project that is left out, so who
+	// made it and when go too. The fingerprint is that of the text served.
+	text := b.String()
+	fp := notebook.Fingerprint(text)
+	return notebook.Doc{Path: doc.Path, Text: text, Fingerprint: fp, Stamp: notebook.Stamp{Kind: doc.Stamp.Kind, Fingerprint: fp}}
 }
 
 // requireSession returns the live session a write needs.
@@ -171,8 +199,13 @@ func (c *call) requireSession(ctx context.Context, handle string) (session.Sessi
 // returns the reminder for a read without one.
 func (c *call) noteRead(ctx context.Context, handle, path string) string {
 	if handle != "" {
-		if s, ok := c.h.sessions.Touch(ctx, handle, c.caller.CredentialID, path, ""); ok {
+		if s, ok := c.h.sessions.Touch(ctx, handle, c.caller.CredentialID, "", ""); ok {
 			c.session = s.Handle
+			// A session shows to whoever can read its space, so it lists
+			// no file of another space.
+			if path != "" && s.Space == c.space {
+				c.h.sessions.Touch(ctx, handle, c.caller.CredentialID, path, "")
+			}
 			return ""
 		}
 	}
@@ -182,16 +215,27 @@ func (c *call) noteRead(ctx context.Context, handle, path string) string {
 func (c *call) op(writeID string) notebook.Op {
 	return notebook.Op{
 		WriteID: writeID,
-		Actor:   notebook.Actor{CredentialID: c.caller.CredentialID, Alias: c.caller.Alias},
+		Actor:   notebook.Actor{CredentialID: c.caller.CredentialID, Alias: c.caller.Alias, Device: c.caller.Device, App: c.caller.App},
 		Session: c.session,
 		Tool:    c.tool,
-		Curator: c.caller.Tier == identity.Curator,
+		Curator: c.caller.Curator,
 	}
+}
+
+// notesLimit bounds what the hub notes about a write once it has landed.
+const notesLimit = 10 * time.Second
+
+// afterWrite returns a context for those notes. The write stands, so a caller
+// that has gone away must not stop them.
+func afterWrite(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), notesLimit)
 }
 
 // accepted finishes an accepted write: it marks the call as recorded,
 // notes the file on the session and flags vendor or model names.
 func (c *call) accepted(ctx context.Context, res notebook.Result, text string) WriteOutput {
+	ctx, cancel := afterWrite(ctx)
+	defer cancel()
 	c.recorded, c.file, c.newFP = true, res.Path, res.Fingerprint
 	if res.Duplicate {
 		c.outcome = "duplicate"
@@ -217,6 +261,8 @@ func (c *call) failed(ctx context.Context, err error) error {
 		return c.refuse("archived", "the project is archived and accepts no writes")
 	case errors.Is(err, notebook.ErrExists):
 		return c.refuse("exists", "already exists")
+	case errors.Is(err, notebook.ErrLimit):
+		return c.refuse("over_limit", "%s", strings.TrimPrefix(err.Error(), notebook.ErrLimit.Error()+": "))
 	case errors.Is(err, storage.ErrCursor):
 		return c.refuse("invalid", "that cursor did not come from this listing. Leave cursor out to start again")
 	case errors.Is(err, notebook.ErrNotFound), errors.Is(err, notebook.ErrBadPath):
@@ -255,9 +301,10 @@ func parseSince(s string) (time.Time, error) {
 	return time.Time{}, errors.New("since must be a date such as 2026-01-31 or a timestamp such as 2026-01-31T09:00:00Z")
 }
 
-// archived reports whether a path belongs to an archived project.
+// archived reports whether a path belongs to an archived project, in trash
+// or not.
 func archived(ctx context.Context, sp *notebook.Space, path string, cache map[string]bool) bool {
-	slug := notebook.ProjectOf(path)
+	slug := notebook.ProjectOf(notebook.Origin(path))
 	if slug == "" {
 		return false
 	}

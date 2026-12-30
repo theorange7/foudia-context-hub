@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
+	"github.com/theorange7/foudia-context-hub/internal/session"
 )
 
 const (
@@ -31,7 +33,7 @@ type CheckInInput struct {
 	Project    string      `json:"project,omitempty" jsonschema:"the project slug, if the work belongs to one"`
 	Intent     string      `json:"intent" jsonschema:"one line that says what this session is for"`
 	Label      string      `json:"label,omitempty" jsonschema:"an optional label for a sub-agent, recorded as claimed"`
-	NewProject *NewProject `json:"new_project,omitempty" jsonschema:"set this to create the named project. Needs write access to the space"`
+	NewProject *NewProject `json:"new_project,omitempty" jsonschema:"set this to create the named project. Needs write access to the space and to the project's path"`
 }
 
 // ClaimView is a live claim on a project.
@@ -52,6 +54,19 @@ type CheckInOutput struct {
 	ContextKind string      `json:"context_kind" jsonschema:"registry or brief"`
 	Context     string      `json:"context" jsonschema:"the project registry, or the project's brief when a project is named"`
 	Claims      []ClaimView `json:"claims,omitempty" jsonschema:"live claims on the project. A claim is advisory"`
+	ClaimsNote  string      `json:"claims_note,omitempty" jsonschema:"set when claims does not show every live claim, and says why"`
+	// Projects is for the curator alone. Anyone else could tell from it that
+	// a project is hidden from them.
+	Projects *ProjectsView `json:"projects,omitempty" jsonschema:"how many projects the space has. Only the curator gets it, at a check-in without a project"`
+}
+
+// ProjectsView is how many projects a space has.
+type ProjectsView struct {
+	Total    int `json:"total"`
+	Active   int `json:"active"`
+	Paused   int `json:"paused"`
+	Archived int `json:"archived"`
+	Room     int `json:"room_for_at_least" jsonschema:"how many more are sure to fit in the project list. Archived projects take up room too"`
 }
 
 // WriteOutput is the result of an accepted write.
@@ -150,7 +165,7 @@ type SessionView struct {
 // SessionsOutput is the session view.
 type SessionsOutput struct {
 	Sessions  []SessionView `json:"sessions"`
-	Truncated bool          `json:"truncated,omitempty" jsonschema:"true when there were more sessions than fit. Narrow the date, space or project"`
+	Truncated bool          `json:"truncated,omitempty" jsonschema:"true when there were more sessions than fit, and some may be missing. Each agent gets an even part of the room. Narrow the date, space or project"`
 	Reminder  string        `json:"reminder,omitempty"`
 }
 
@@ -182,8 +197,12 @@ func (h *Hub) addAgentTools(srv *mcp.Server) {
 		endpoint = CuratorPath
 	}
 	addTool(h, srv, endpoint, &mcp.Tool{
+		Name:        "spaces",
+		Description: "List the spaces you can use, each with what it is for and whether you can read or write there. Call it when you do not know which space to check in to.",
+	}, h.spacesView)
+	addTool(h, srv, endpoint, &mcp.Tool{
 		Name:        "check_in",
-		Description: "Call this first, before any other tool. Opens a work session in a space and returns the session handle to pass to every later call, your alias, and starting context: the project registry, or the project's brief when you name a project.",
+		Description: "Call this first, before any tool but spaces. Opens a work session in a space and returns the session handle to pass to every later call, your alias, and starting context: the project registry, or the project's brief when you name a project.",
 	}, h.checkIn)
 	addTool(h, srv, endpoint, &mcp.Tool{
 		Name:        "checkpoint",
@@ -247,20 +266,27 @@ func (h *Hub) checkIn(ctx context.Context, c *call, in CheckInInput) (CheckInOut
 		if in.Project == "" {
 			return out, c.refuse("invalid", "new_project needs a project slug in project")
 		}
-		if _, err := c.open(ctx, in.Space, "", identity.Write); err != nil {
-			return out, err
+		// The project is a change to the space, and its brief is a write
+		// under its own path. A narrower grant can close either.
+		for _, p := range []string{"", path, path + "brief.md"} {
+			if _, err := c.open(ctx, in.Space, p, identity.Write); err != nil {
+				return out, err
+			}
 		}
 	} else if in.Project != "" {
 		p, err := sp.Project(ctx, in.Project)
 		if err != nil {
 			return out, c.failed(ctx, err)
 		}
-		if p.State == notebook.Archived && c.caller.Tier != identity.Curator {
+		if p.State == notebook.Archived && !c.caller.Curator {
 			return out, c.refuse("archived", "the project is archived. Read its files with include_archived")
 		}
 	}
 
 	s, err := h.sessions.Open(ctx, c.caller.CredentialID, c.caller.Alias, in.Space, in.Project, intent, in.Label)
+	if errors.Is(err, session.ErrTooMany) {
+		return out, c.refuse("over_limit", "this credential opened too many sessions in a short time. Keep using the session handle you have, or wait %d seconds and check in again", int(session.OpenEvery.Seconds()))
+	}
 	if err != nil {
 		h.StorageFailed(ctx, "instance", err)
 		return out, c.refuse("error", "storage failure: try again")
@@ -281,13 +307,13 @@ func (h *Hub) checkIn(ctx context.Context, c *call, in CheckInInput) (CheckInOut
 	key := notebook.RegistryPath
 	if in.Project != "" {
 		out.ContextKind, key = "brief", path+"brief.md"
-		claims, err := sp.Claims(ctx, in.Project)
-		if err != nil {
+		if out.Claims, out.ClaimsNote, err = c.claims(ctx, sp, in.Space, in.Project); err != nil {
 			return CheckInOutput{}, c.failed(ctx, err)
 		}
-		for _, cl := range claims {
-			out.Claims = append(out.Claims, ClaimView{Path: cl.Path, Alias: cl.Alias, Subject: cl.Subject, Expires: cl.Expires})
-		}
+	}
+	if !c.canRead(ctx, in.Space, key) {
+		// The check-in stands, and the page looks as if it is not there.
+		return out, nil
 	}
 	doc, err := sp.Read(ctx, key)
 	switch {
@@ -296,8 +322,48 @@ func (h *Hub) checkIn(ctx context.Context, c *call, in CheckInInput) (CheckInOut
 	case err != nil:
 		return CheckInOutput{}, c.failed(ctx, err)
 	}
-	out.Context = doc.Text
+	out.Context = c.view(ctx, doc).Text
+	if in.Project == "" && c.caller.Curator {
+		n := notebook.CountProjects(doc.Text)
+		out.Projects = &ProjectsView{Total: n.Total, Active: n.Active, Paused: n.Paused, Archived: n.Archived, Room: n.Room}
+	}
 	return out, nil
+}
+
+// claims returns the live claims on a project that the caller may read, and
+// a note when that is not all of them.
+//
+// The cap on claims keeps a credential to MaxClaims. More can be there from
+// before the cap, or by a move. Then each credential shows its newest, so
+// that one agent's pile does not hide another's claims or fill the answer.
+func (c *call) claims(ctx context.Context, sp *notebook.Space, space, project string) (shown []ClaimView, note string, err error) {
+	live, whole, err := sp.Claims(ctx, project)
+	if err != nil {
+		return nil, "", err
+	}
+	count, left := map[string]int{}, 0
+	for _, cl := range slices.Backward(live) {
+		if !c.canRead(ctx, space, cl.Path) {
+			continue
+		}
+		owner := cl.Credential
+		if owner == "" {
+			owner = "alias " + cl.Alias
+		}
+		if count[owner]++; count[owner] > notebook.MaxClaims {
+			left++
+			continue
+		}
+		shown = append(shown, ClaimView{Path: cl.Path, Alias: cl.Alias, Subject: cl.Subject, Expires: cl.Expires})
+	}
+	slices.Reverse(shown)
+	if left > 0 {
+		note = plural(left, "more live claim") + " left out: one agent has too many to show. List " + projectPath(project) + "claims/ to see every claim. "
+	}
+	if !whole {
+		note += "The hub started a short time ago and still reads this project's claims, so live ones may be missing here. Check in again in a minute."
+	}
+	return shown, strings.TrimSpace(note), nil
 }
 
 func (h *Hub) checkpoint(ctx context.Context, c *call, in CheckpointInput) (WriteOutput, error) {
@@ -309,10 +375,7 @@ func (h *Hub) checkpoint(ctx context.Context, c *call, in CheckpointInput) (Writ
 	if text == "" || len(text) > 2000 {
 		return WriteOutput{}, c.refuse("invalid", "a checkpoint is a short text of 2,000 characters or fewer")
 	}
-	dir := "inbox/"
-	if s.Project != "" {
-		dir = projectPath(s.Project) + "sessions/"
-	}
+	dir, _ := notebook.EntryDir(s.Project, "checkpoint")
 	sp, err := c.open(ctx, s.Space, dir, identity.Write)
 	if err != nil {
 		return WriteOutput{}, err
@@ -322,10 +385,22 @@ func (h *Hub) checkpoint(ctx context.Context, c *call, in CheckpointInput) (Writ
 		return WriteOutput{}, c.failed(ctx, err)
 	}
 	out := c.accepted(ctx, res, text)
-	if !res.Duplicate {
-		if err := h.sessions.AddCheckpoint(ctx, s.Handle, c.caller.CredentialID, text, res.Path); err != nil {
-			h.StorageFailed(ctx, "instance", err)
+	ctx, cancel := afterWrite(ctx)
+	defer cancel()
+	if res.Duplicate {
+		// A retry may follow a call that stored the entry and then failed, so
+		// the session may still lack it. But a used write ID stores nothing,
+		// so the session gets the text only when the entry really holds it.
+		doc, err := sp.Read(ctx, res.Path)
+		if err != nil && !errors.Is(err, notebook.ErrNotFound) {
+			h.StorageFailed(ctx, s.Space, err)
 		}
+		if err != nil || doc.Stamp.Type != "checkpoint" || doc.Text != text {
+			return out, nil
+		}
+	}
+	if err := h.sessions.AddCheckpoint(ctx, s.Handle, c.caller.CredentialID, text, res.Path); err != nil {
+		h.StorageFailed(ctx, "instance", err)
 	}
 	return out, nil
 }
@@ -348,6 +423,7 @@ func (h *Hub) read(ctx context.Context, c *call, in ReadInput) (ReadOutput, erro
 		return ReadOutput{}, c.failed(ctx, err)
 	}
 	c.newFP = doc.Fingerprint
+	doc = c.view(ctx, doc)
 	st := doc.Stamp
 	out := ReadOutput{
 		Path: path, Text: doc.Text, Fingerprint: doc.Fingerprint, Kind: string(st.Kind), Type: st.Type,
@@ -366,19 +442,27 @@ func (h *Hub) list(ctx context.Context, c *call, in ListInput) (ListOutput, erro
 		c.outcome = "not_found"
 		return ListOutput{}, errNotFound
 	}
-	// The space must exist and the caller must hold some grant in it. Each
-	// item is then checked on its own, so a listing shows only what the
-	// caller can read.
+	// The space must exist and the caller must be able to read something in
+	// it. Each item is then checked on its own, so a listing shows only what
+	// the caller can read.
 	if !notebook.SlugPattern.MatchString(in.Space) {
 		c.outcome = "not_found"
 		return ListOutput{}, errNotFound
 	}
 	c.space, c.file = in.Space, prefix
-	sp, ok := h.spaces[in.Space]
+	if !h.opts.Identity.Reaches(ctx, c.caller, in.Space, "") {
+		c.outcome = "denied_scope"
+		return ListOutput{}, errNotFound
+	}
+	sp, ok := h.Space(in.Space)
 	if !ok {
 		c.outcome = "not_found"
 		return ListOutput{}, errNotFound
 	}
+	// Page after empty page would give away how much a closed folder holds.
+	// So the store is not asked about one, and it looks like a folder that is
+	// not there. A bad argument is refused first, as it is for any folder.
+	reaches := h.opts.Identity.Reaches(ctx, c.caller, in.Space, prefix)
 	out := ListOutput{Items: []ListItem{}, Reminder: c.noteRead(ctx, in.Session, "")}
 	states := map[string]bool{}
 	visible := func(path string) bool {
@@ -396,6 +480,9 @@ func (h *Hub) list(ctx context.Context, c *call, in ListInput) (ListOutput, erro
 		if err != nil {
 			return ListOutput{}, c.refuse("invalid", "%s", err)
 		}
+		if !reaches {
+			return out, nil
+		}
 		changes, err := sp.ChangesSince(ctx, since)
 		if err != nil {
 			return ListOutput{}, c.failed(ctx, err)
@@ -404,13 +491,32 @@ func (h *Hub) list(ctx context.Context, c *call, in ListInput) (ListOutput, erro
 			if !strings.HasPrefix(ch.Path, prefix) || !visible(ch.Path) {
 				continue
 			}
+			if ch.Path == notebook.RegistryPath {
+				// The change may be to a project the caller cannot read. It
+				// shows only when the caller gets the very page it made.
+				doc, err := sp.Read(ctx, ch.Path)
+				if err != nil && !errors.Is(err, notebook.ErrNotFound) {
+					return ListOutput{}, c.failed(ctx, err)
+				}
+				if c.view(ctx, doc).Fingerprint != ch.Fingerprint {
+					continue
+				}
+			}
 			t := ch.Time
 			out.Items = append(out.Items, ListItem{Path: ch.Path, ChangedBy: ch.Alias, ChangedAt: &t, Fingerprint: ch.Fingerprint, Removed: ch.Event == "remove"})
 		}
 		return out, nil
 	}
 
-	paths, next, err := sp.List(ctx, prefix, in.Cursor, listLimit)
+	scope := cursorScope(c.caller.CredentialID, in.Space, prefix)
+	cursor, err := h.openCursor(in.Cursor, scope)
+	if err != nil {
+		return ListOutput{}, c.failed(ctx, err)
+	}
+	if !reaches {
+		return out, nil
+	}
+	paths, next, err := sp.List(ctx, prefix, cursor, listLimit)
 	if err != nil {
 		return ListOutput{}, c.failed(ctx, err)
 	}
@@ -419,7 +525,7 @@ func (h *Hub) list(ctx context.Context, c *call, in ListInput) (ListOutput, erro
 			out.Items = append(out.Items, ListItem{Path: p, Kind: string(notebook.KindOf(p))})
 		}
 	}
-	out.NextCursor = next
+	out.NextCursor = h.sealCursor(next, scope)
 	return out, nil
 }
 
@@ -431,24 +537,27 @@ func (h *Hub) sessionView(ctx context.Context, c *call, in SessionsInput) (Sessi
 	if in.Space != "" {
 		c.space = in.Space
 	}
-	all, err := h.sessions.Since(ctx, since)
+	seen := map[[2]string]bool{}
+	// A session shows only to a caller who can read its space or project.
+	show := func(space, project string) bool {
+		if (in.Space != "" && space != in.Space) || (in.Project != "" && project != in.Project) {
+			return false
+		}
+		k := [2]string{space, project}
+		ok, known := seen[k]
+		if !known {
+			ok = c.canRead(ctx, space, projectPath(project))
+			seen[k] = ok
+		}
+		return ok
+	}
+	all, cut, err := h.sessions.Since(ctx, since, maxViews, show)
 	if err != nil {
 		h.StorageFailed(ctx, "instance", err)
 		return SessionsOutput{}, c.refuse("error", "storage failure: try again")
 	}
-	out := SessionsOutput{Sessions: []SessionView{}, Reminder: c.noteRead(ctx, in.Session, "")}
+	out := SessionsOutput{Sessions: []SessionView{}, Truncated: cut, Reminder: c.noteRead(ctx, in.Session, "")}
 	for _, s := range all {
-		if (in.Space != "" && s.Space != in.Space) || (in.Project != "" && s.Project != in.Project) {
-			continue
-		}
-		// A session shows only to a caller who can read its space or project.
-		if !c.canRead(ctx, s.Space, projectPath(s.Project)) {
-			continue
-		}
-		if len(out.Sessions) == maxViews {
-			out.Truncated = true
-			break
-		}
 		v := SessionView{Alias: s.Alias, Label: s.Label, Space: s.Space, Project: s.Project, Intent: s.Intent, Start: s.Opened, End: s.Closed}
 		for _, cp := range s.Checkpoints {
 			if c.canRead(ctx, s.Space, cp.Path) {
@@ -478,13 +587,25 @@ func (h *Hub) addEntry(ctx context.Context, c *call, in AddEntryInput) (WriteOut
 	if in.Type == "checkpoint" {
 		return WriteOutput{}, c.refuse("invalid", "use the checkpoint tool for a checkpoint")
 	}
-	dir := "inbox/"
-	if in.Project != "" {
-		if !notebook.SlugPattern.MatchString(in.Project) {
+	if in.Project != "" && !notebook.SlugPattern.MatchString(in.Project) {
+		c.outcome = "not_found"
+		return WriteOutput{}, errNotFound
+	}
+	dir, ok := notebook.EntryDir(in.Project, in.Type)
+	if !ok {
+		return WriteOutput{}, c.refuse("invalid", "type must be note, log, decision or claim")
+	}
+	if in.Supersedes != "" {
+		// The earlier entry gets a mark that says what replaced it, which is
+		// a write to it.
+		old, err := notebook.Clean(in.Supersedes)
+		if err != nil {
 			c.outcome = "not_found"
 			return WriteOutput{}, errNotFound
 		}
-		dir = projectPath(in.Project)
+		if _, err := c.open(ctx, s.Space, old, identity.Write); err != nil {
+			return WriteOutput{}, err
+		}
 	}
 	sp, err := c.open(ctx, s.Space, dir, identity.Write)
 	if err != nil {
@@ -494,14 +615,6 @@ func (h *Hub) addEntry(ctx context.Context, c *call, in AddEntryInput) (WriteOut
 	if in.ExpiresMinutes > 0 {
 		expires := h.opts.Now().UTC().Add(time.Duration(in.ExpiresMinutes) * time.Minute)
 		req.Expires = &expires
-	}
-	if in.Supersedes != "" {
-		// The earlier entry must be readable by the caller.
-		old, err := notebook.Clean(in.Supersedes)
-		if err != nil || !c.canRead(ctx, s.Space, old) {
-			c.outcome = "not_found"
-			return WriteOutput{}, errNotFound
-		}
 	}
 	res, err := sp.AddEntry(ctx, c.op(in.WriteID), req)
 	if err != nil {

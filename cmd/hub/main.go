@@ -161,15 +161,23 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 	if err := registry.Load(ctx); err != nil {
 		return err
 	}
+	containers := map[string]string{}
+	if c.Storage.Adapter == "r2" { // the page's deletion steps are Cloudflare's
+		for _, sp := range c.Spaces {
+			containers[sp.Slug] = sp.Container
+		}
+	}
 	hub, err := server.New(ctx, server.Options{
-		PublicURL: c.PublicURL,
-		Version:   version,
-		Identity:  registry,
-		Instance:  set.Instance,
-		Spaces:    set.Spaces,
-		Locked:    set.Locked,
-		FlagWords: c.FlagWords,
-		Alerts:    alerts,
+		PublicURL:  c.PublicURL,
+		Version:    version,
+		Identity:   registry,
+		Instance:   set.Instance,
+		Spaces:     set.Spaces,
+		Locked:     set.Locked,
+		Spares:     set.Spares,
+		Containers: containers,
+		FlagWords:  c.FlagWords,
+		Alerts:     alerts,
 		Limits: server.Limits{
 			PerCredential: c.Limits.PerCredential, PerAddress: c.Limits.PerAddressSignin,
 			RateSpike: c.Limits.RateSpike, DenialBurst: c.Limits.DenialBurst,
@@ -189,7 +197,6 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 	if m.dev {
 		_, token, err := registry.Enrol(ctx, identity.EnrolRequest{
 			Alias:  "dev-writer",
-			Tier:   identity.Writer,
 			Grants: []identity.Grant{{Space: "dev", Access: identity.Write}},
 		})
 		if err != nil {

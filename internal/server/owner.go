@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/audit"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
+	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/storage"
 )
 
@@ -58,22 +58,6 @@ func (h *Hub) SetPaused(ctx context.Context, paused bool) error {
 	return nil
 }
 
-// SpaceSlugs lists the instance's spaces.
-func (h *Hub) SpaceSlugs() []string {
-	out := make([]string, 0, len(h.spaces))
-	for slug := range h.spaces {
-		out = append(out, slug)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// Space returns one space's notebook.
-func (h *Hub) Space(slug string) (*notebook.Space, bool) {
-	sp, ok := h.spaces[slug]
-	return sp, ok
-}
-
 // OwnerOp is a write the owner makes through hubctl.
 func OwnerOp(tool, writeID string) notebook.Op {
 	return notebook.Op{
@@ -94,4 +78,21 @@ func (h *Hub) RecordEvent(ctx context.Context, event, credentialID, alias, detai
 		h.StorageFailed(ctx, "instance", err)
 	}
 	return err
+}
+
+// Apps lists the apps that are connected through a sign-in. A hub without
+// sign-in has none.
+func (h *Hub) Apps() []oauth.App {
+	if h.signIn == nil {
+		return []oauth.App{}
+	}
+	return h.signIn.Apps()
+}
+
+// Disconnect ends one app's sign-in from its next request on.
+func (h *Hub) Disconnect(ctx context.Context, id string) error {
+	if h.signIn == nil {
+		return oauth.ErrNoApp
+	}
+	return h.signIn.Disconnect(ctx, id)
 }

@@ -147,9 +147,9 @@ func byHand(c *auth.AuthorizationCodeHandlerConfig) {
 	c.PreregisteredClient = &oauthex.ClientCredentials{ClientID: "acme-app"}
 }
 
-func enrolSignIn(t *testing.T, r *identity.Registry, alias string, tier identity.Tier, grants ...identity.Grant) identity.Credential {
+func enrolSignIn(t *testing.T, r *identity.Registry, alias string, curator bool, grants ...identity.Grant) identity.Credential {
 	t.Helper()
-	c, token, err := r.Enrol(context.Background(), identity.EnrolRequest{Alias: alias, Tier: tier, SignIn: true, Grants: grants})
+	c, token, err := r.Enrol(context.Background(), identity.EnrolRequest{Alias: alias, Curator: curator, SignIn: true, Grants: grants})
 	if err != nil || token != "" {
 		t.Fatalf("enrol: %q, %v", token, err)
 	}
@@ -192,7 +192,7 @@ func TestClientsSignInByEveryRoute(t *testing.T) {
 				// The client refreshes a token this short before every call.
 				in.AccessTTL = 5 * time.Second
 			})
-			cred := enrolSignIn(t, f.identity, "scribe", identity.Writer, identity.Grant{Access: identity.Write, Space: "home"})
+			cred := enrolSignIn(t, f.identity, "scribe", anAgent, identity.Grant{Access: identity.Write, Space: "home"})
 			cs, err := f.connectBySignIn(t, server.AgentPath, cred.ID, route.change)
 			if err != nil {
 				t.Fatal(err)
@@ -224,7 +224,7 @@ func TestClientsSignInByEveryRoute(t *testing.T) {
 
 func TestCuratorSignsInAtItsOwnEndpoint(t *testing.T) {
 	f := newSignInFixture(t, nil)
-	keeper := enrolSignIn(t, f.identity, "keeper", identity.Curator)
+	keeper := enrolSignIn(t, f.identity, "keeper", theCurator)
 	if _, err := f.connectBySignIn(t, server.AgentPath, keeper.ID, byHand); err == nil {
 		t.Error("the curator signed in at the agents' endpoint")
 	}
@@ -249,7 +249,7 @@ func TestCuratorSignsInAtItsOwnEndpoint(t *testing.T) {
 
 func TestAStrangerIsRefusedAndReported(t *testing.T) {
 	f := newSignInFixture(t, func(in *server.SignIn) { in.Owner = owner{refuse: true} })
-	cred := enrolSignIn(t, f.identity, "scribe", identity.Writer)
+	cred := enrolSignIn(t, f.identity, "scribe", anAgent)
 	if _, err := f.connectBySignIn(t, server.AgentPath, cred.ID, byHand); err == nil {
 		t.Fatal("a stranger signed in")
 	}

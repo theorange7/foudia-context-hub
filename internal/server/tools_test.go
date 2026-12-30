@@ -21,19 +21,20 @@ import (
 // body it saw.
 type agent struct {
 	t      *testing.T
+	token  string
 	cs     *mcp.ClientSession
 	bodies []string
 	n      int
 }
 
-func (f *fixture) agent(t *testing.T, alias string, tier identity.Tier, grants ...identity.Grant) *agent {
+func (f *fixture) agent(t *testing.T, alias string, curator bool, grants ...identity.Grant) *agent {
 	t.Helper()
-	token := f.enrol(t, alias, tier, grants...)
+	token := f.enrol(t, alias, curator, grants...)
 	path := server.AgentPath
-	if tier == identity.Curator {
+	if curator {
 		path = server.CuratorPath
 	}
-	return &agent{t: t, cs: f.connectAt(t, token, path)}
+	return &agent{t: t, token: token, cs: f.connectAt(t, token, path)}
 }
 
 func (a *agent) writeID() string {
@@ -98,16 +99,16 @@ func homeGrant(access identity.Access) identity.Grant {
 
 func TestAgentToolsEndToEnd(t *testing.T) {
 	f := newFixture(t)
-	writer := f.agent(t, "scribe", identity.Writer, homeGrant(identity.Write))
-	reader := f.agent(t, "lookout", identity.Reader, homeGrant(identity.Read))
+	writer := f.agent(t, "scribe", anAgent, homeGrant(identity.Write))
+	reader := f.agent(t, "lookout", anAgent, homeGrant(identity.Read))
 
-	// The agent endpoint has seven tools or fewer.
+	// The agent endpoint has eight tools.
 	tools, err := writer.cs.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 7 {
-		t.Fatalf("the agent endpoint has %d tools, want 7", len(tools.Tools))
+	if len(tools.Tools) != 8 {
+		t.Fatalf("the agent endpoint has %d tools, want 8", len(tools.Tools))
 	}
 
 	// A project is created through check_in.
@@ -242,13 +243,108 @@ func TestAgentToolsEndToEnd(t *testing.T) {
 	}
 }
 
+// The device and the app's own label are on every record and log line of a
+// call. They are in no file, no stamp and no alert.
+func TestDeviceAndAppAreOnRecordOnly(t *testing.T) {
+	f := newFixture(t)
+	const device, app = "test-laptop", "Go-http-client/1.1"
+	writer := f.agent(t, "scribe", anAgent, homeGrant(identity.Write))
+	session := writer.checkIn("home", "", nil)
+	old := writer.ok("add_entry", map[string]any{"session": session, "write_id": writer.writeID(), "type": "decision", "text": "a model-x9 note"})
+	writer.ok("add_entry", map[string]any{"session": session, "write_id": writer.writeID(), "type": "decision", "text": "a newer note", "supersedes": old["path"]})
+	page := writer.ok("edit_page", map[string]any{"session": session, "write_id": writer.writeID(), "path": "plan.md", "text": "a plan"})
+	writer.ok("edit_page", map[string]any{"session": session, "write_id": writer.writeID(), "path": "plan.md", "delete": true, "base_fingerprint": page["fingerprint"]})
+	events := map[string]bool{}
+	for _, r := range chainRecords(t, f.home) {
+		events[r.Event] = true
+		if r.Device != device || r.App != app {
+			t.Errorf("record %d (%s %s) has the device %q and app %q", r.Seq, r.Tool, r.Event, r.Device, r.App)
+		}
+	}
+	if !events["write"] || !events["remove"] || !events["supersede"] {
+		t.Errorf("events on record = %v", events)
+	}
+	calls := 0
+	for line := range strings.Lines(f.logs.String()) {
+		if !strings.Contains(line, `"tool"`) {
+			continue
+		}
+		calls++
+		if !strings.Contains(line, `"device":"`+device+`"`) || !strings.Contains(line, `"app":"`+app+`"`) {
+			t.Errorf("a call's log line lacks them: %s", line)
+		}
+	}
+	if calls != 5 {
+		t.Errorf("%d calls logged, want 5", calls)
+	}
+	all, err := f.home.List(context.Background(), "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range all.Keys {
+		obj, err := f.home.Read(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(key, audit.Prefix) && (strings.Contains(string(obj.Data), device) || strings.Contains(string(obj.Data), app)) {
+			t.Errorf("%s holds the device or the app: %s", key, obj.Data)
+		}
+	}
+	if len(f.alerts.Alerts()) == 0 {
+		t.Error("the flagged name raised no alert")
+	}
+	if got := fmt.Sprint(f.alerts.Alerts()); strings.Contains(got, device) || strings.Contains(got, app) {
+		t.Errorf("an alert names the device or the app: %s", got)
+	}
+}
+
+// An agent learns which spaces it can use and how. A space it cannot use is
+// not mentioned, and an exception is not explained.
+func TestSpacesTool(t *testing.T) {
+	f := newFixture(t)
+	whole := f.agent(t, "whole", anAgent, homeGrant(identity.Write), identity.Grant{Space: "work", Access: identity.Read}, identity.Grant{Space: "gone", Access: identity.Write})
+	narrow := f.agent(t, "narrow", anAgent, homeGrant(identity.Write), identity.Grant{Space: "home", Path: "projects/tax/", Access: identity.None})
+	folder := f.agent(t, "folder", anAgent, identity.Grant{Space: "work", Path: "inbox/", Access: identity.Read}, homeGrant(identity.None))
+	nobody := f.agent(t, "nobody", anAgent)
+	curator := f.agent(t, "keeper", theCurator)
+	ctx := context.Background()
+	if err := f.hub.Describe(ctx, "work", "Notes for Acme Garden"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"two\nlines", " padded", strings.Repeat("x", server.MaxDescription+1)} {
+		if err := f.hub.Describe(ctx, "home", bad); err == nil {
+			t.Errorf("the description %q was taken", bad)
+		}
+	}
+	if err := f.hub.Describe(ctx, "nowhere", "x"); err == nil {
+		t.Error("a space that is not there was described")
+	}
+	check := func(a *agent, want string) {
+		t.Helper()
+		got, err := json.Marshal(a.ok("spaces", map[string]any{})["spaces"])
+		if err != nil || string(got) != want {
+			t.Errorf("spaces = %s, %v, want %s", got, err, want)
+		}
+	}
+	check(whole, `[{"access":"write","name":"home"},{"access":"read","description":"Notes for Acme Garden","name":"work"}]`)
+	check(narrow, `[{"access":"partial","name":"home"}]`)
+	check(folder, `[{"access":"partial","description":"Notes for Acme Garden","name":"work"}]`)
+	check(nobody, `[]`)
+	check(curator, `[{"access":"write","name":"home"},{"access":"write","description":"Notes for Acme Garden","name":"work"}]`)
+
+	f.start(t)
+	if got := f.hub.Description("work"); got != "Notes for Acme Garden" {
+		t.Errorf("after a restart the description is %q", got)
+	}
+}
+
 func TestScopesFilterListsAndSessions(t *testing.T) {
 	f := newFixture(t)
-	writer := f.agent(t, "scribe", identity.Writer, homeGrant(identity.Write))
-	narrow := f.agent(t, "narrow", identity.Reader,
+	writer := f.agent(t, "scribe", anAgent, homeGrant(identity.Write))
+	narrow := f.agent(t, "narrow", anAgent,
 		identity.Grant{Space: "home", Path: "projects/garden/", Access: identity.Read},
 		identity.Grant{Space: "home", Path: "projects/garden/notes/", Access: identity.None})
-	outsider := f.agent(t, "outsider", identity.Reader, identity.Grant{Space: "work", Access: identity.Read})
+	outsider := f.agent(t, "outsider", anAgent, identity.Grant{Space: "work", Access: identity.Read})
 
 	gs := writer.checkIn("home", "garden", map[string]any{"new_project": map[string]any{"name": "Garden"}})
 	note := writer.ok("add_entry", map[string]any{"session": gs, "write_id": writer.writeID(), "type": "note", "project": "garden", "text": "hidden from narrow"})
@@ -282,9 +378,7 @@ func TestScopesFilterListsAndSessions(t *testing.T) {
 	}
 
 	// A caller with no grant in the space sees nothing of it.
-	if out := outsider.ok("list", map[string]any{"space": "home"}); len(out["items"].([]any)) != 0 {
-		t.Errorf("an outsider's listing = %v", out["items"])
-	}
+	outsider.refused("list", map[string]any{"space": "home"}, "not found")
 	if out := outsider.ok("sessions", map[string]any{"since": "2020-01-01"}); len(out["sessions"].([]any)) != 0 {
 		t.Errorf("an outsider's session view = %v", out["sessions"])
 	}
@@ -293,16 +387,16 @@ func TestScopesFilterListsAndSessions(t *testing.T) {
 func TestCuratorEndpoint(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	writer := f.agent(t, "scribe", identity.Writer,
+	writer := f.agent(t, "scribe", anAgent,
 		homeGrant(identity.Write), identity.Grant{Space: "home", Path: "projects/garden/plan.md", Access: identity.Write})
-	curator := f.agent(t, "keeper", identity.Curator)
+	curator := f.agent(t, "keeper", theCurator)
 
 	tools, err := curator.cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 12 {
-		t.Errorf("the curator endpoint has %d tools, want 12", len(tools.Tools))
+	if len(tools.Tools) != 13 {
+		t.Errorf("the curator endpoint has %d tools, want 13", len(tools.Tools))
 	}
 
 	ws := writer.checkIn("home", "garden", map[string]any{"new_project": map[string]any{"name": "Garden"}})
@@ -342,11 +436,11 @@ func TestCuratorEndpoint(t *testing.T) {
 	}
 
 	// The curator connects at its own endpoint path, and a writer cannot.
-	writerToken := f.enrol(t, "second-writer", identity.Writer, homeGrant(identity.Write))
+	writerToken := f.enrol(t, "second-writer", anAgent, homeGrant(identity.Write))
 	if res := post(t, f.url+server.CuratorPath, writerToken); res.StatusCode != http.StatusUnauthorized {
 		t.Errorf("a writer at the curator endpoint: status %d, want 401", res.StatusCode)
 	}
-	curatorToken := f.enrol(t, "second-keeper", identity.Curator)
+	curatorToken := f.enrol(t, "second-keeper", theCurator)
 	if res := post(t, f.url+server.AgentPath, curatorToken); res.StatusCode != http.StatusUnauthorized {
 		t.Errorf("a curator at the agent endpoint: status %d, want 401", res.StatusCode)
 	}
@@ -372,7 +466,7 @@ func TestCuratorEndpoint(t *testing.T) {
 // The hub also serves clients that still use the initialize handshake.
 func TestLegacyHandshake(t *testing.T) {
 	f := newFixture(t)
-	token := f.enrol(t, "legacy", identity.Writer, homeGrant(identity.Write))
+	token := f.enrol(t, "legacy", anAgent, homeGrant(identity.Write))
 	rpc := func(body string) string {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodPost, f.url+server.AgentPath, strings.NewReader(body))

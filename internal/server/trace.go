@@ -26,6 +26,8 @@ type trace struct {
 
 	mu      sync.Mutex
 	alias   string
+	device  string
+	app     string
 	method  string
 	outcome string
 	reason  string
@@ -70,6 +72,8 @@ func (h *Hub) observe(next http.Handler) http.Handler {
 		h.opts.Logger.LogAttrs(r.Context(), slog.LevelInfo, "request",
 			slog.String("request_id", t.id),
 			slog.String("alias", t.alias),
+			slog.String("device", t.device),
+			slog.String("app", t.app),
 			slog.String("endpoint", short(r.URL.Path, 100)),
 			slog.String("method", t.method),
 			slog.String("outcome", t.outcome),
@@ -125,7 +129,7 @@ func (h *Hub) noteMethod(next mcp.MethodHandler) mcp.MethodHandler {
 		caller, _ := req.GetExtra().TokenInfo.Extra[extraCaller].(identity.Caller)
 		t.set(func(t *trace) { t.outcome = "invalid" })
 		h.recordOnInstance(ctx, audit.Record{
-			Time: t.start.UTC(), Credential: caller.CredentialID, Alias: caller.Alias, Tool: short(call.Params.Name, 60), Outcome: "invalid",
+			Time: t.start.UTC(), Credential: caller.CredentialID, Alias: caller.Alias, Device: caller.Device, App: caller.App, Tool: short(call.Params.Name, 60), Outcome: "invalid",
 		})
 		return res, err
 	}
@@ -153,7 +157,7 @@ func (h *Hub) limitCaller(next http.Handler) http.Handler {
 			return
 		}
 		h.record(r.Context(), first, audit.Record{
-			Time: traceOf(r.Context()).start.UTC(), Credential: caller.CredentialID, Alias: caller.Alias,
+			Time: traceOf(r.Context()).start.UTC(), Credential: caller.CredentialID, Alias: caller.Alias, Device: caller.Device, App: caller.App,
 			Event: "request_refused", Path: r.URL.Path, Outcome: "rate_limited",
 		})
 		if first {

@@ -131,7 +131,7 @@ const (
 
 func TestEveryRequestLogsOneLine(t *testing.T) {
 	m := newMonitored(t, server.Limits{}, nil)
-	token := m.enrol(t, "scribe", identity.Writer, identity.Grant{Access: identity.Write, Space: "home"})
+	token := m.enrol(t, "scribe", anAgent, identity.Grant{Access: identity.Write, Space: "home"})
 	for _, tt := range []struct{ name, token, body, outcome, field, value string }{
 		{"initialize", token, hello, "ok", "method", "initialize"},
 		{"tools/list", token, tools, "ok", "method", "tools/list"},
@@ -185,8 +185,8 @@ func TestEveryRequestLogsOneLine(t *testing.T) {
 
 func TestCredentialRateLimit(t *testing.T) {
 	m := newMonitored(t, server.Limits{PerCredential: 5}, nil)
-	busy := m.enrol(t, "busy", identity.Writer, identity.Grant{Access: identity.Write, Space: "home"})
-	calm := m.enrol(t, "calm", identity.Writer)
+	busy := m.enrol(t, "busy", anAgent, identity.Grant{Access: identity.Write, Space: "home"})
+	calm := m.enrol(t, "calm", anAgent)
 	limited := 0
 	for range 20 {
 		if resp := m.rpc(t, busy, tools); resp.StatusCode == http.StatusTooManyRequests {
@@ -248,7 +248,7 @@ func TestFloodOfRefusalsIsCounted(t *testing.T) {
 	if n := strings.Count(m.kinds(), "rate_spike"); n != 1 {
 		t.Errorf("%d rate spikes", n)
 	}
-	token := m.enrol(t, "scribe", identity.Writer)
+	token := m.enrol(t, "scribe", anAgent)
 	if resp := m.rpc(t, token, tools); resp.StatusCode != http.StatusOK {
 		t.Errorf("a good token in a flood: %d", resp.StatusCode)
 	}
@@ -256,7 +256,7 @@ func TestFloodOfRefusalsIsCounted(t *testing.T) {
 
 func TestDenialBurst(t *testing.T) {
 	m := newMonitored(t, server.Limits{DenialBurst: 4}, nil)
-	token := m.enrol(t, "scribe", identity.Writer, identity.Grant{Access: identity.Write, Space: "home"})
+	token := m.enrol(t, "scribe", anAgent, identity.Grant{Access: identity.Write, Space: "home"})
 	for i := range 6 {
 		m.rpc(t, token, denied)
 		if got, want := m.kinds(), i >= 3; (got == "denial_burst") != want {
@@ -274,7 +274,7 @@ func TestDenialBurst(t *testing.T) {
 
 func TestRevokedAlertSaysWhose(t *testing.T) {
 	m := newMonitored(t, server.Limits{}, nil)
-	cred, token, err := m.identity.Enrol(context.Background(), identity.EnrolRequest{Alias: "gone", Tier: identity.Writer})
+	cred, token, err := m.identity.Enrol(context.Background(), identity.EnrolRequest{Alias: "gone"})
 	if err != nil {
 		t.Fatal(err)
 	}
