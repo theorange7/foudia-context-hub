@@ -124,47 +124,53 @@ func (r *run) provision() func(context.Context) error {
 			_, err = io.WriteString(r.Stdout, text)
 			return err
 		}
-		p, err := provision.Plan(c)
+		p, err := provision.Plan(c, "provision")
 		if err != nil {
 			return coded{ExitRefused, err}
 		}
 		if r.dryRun {
 			return r.showPlan(p)
 		}
-		token := r.Getenv("CLOUDFLARE_API_TOKEN")
-		if *fromStdin {
-			err := r.readSecret(ctx, "admin token (hidden): ", func() (err error) {
-				token, err = bufio.NewReader(io.LimitReader(r.Stdin, 4096)).ReadString('\n')
-				return err
-			})
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-		}
-		token = strings.TrimSpace(token)
-		if token == "" {
-			return usage("provisioning needs an admin token in $CLOUDFLARE_API_TOKEN or through --admin-token-stdin. It needs the permissions Workers R2 Storage Write and Account API Tokens Write, and it is not kept")
-		}
-		s, err := config.LoadSecrets(r.dir)
-		if err != nil {
-			return err
-		}
-		r2 := &provision.R2{
-			API: r.CloudflareAPI, Token: token, Adopt: *adopt, Log: r.progress,
-			Save: func(c *config.Config, s *config.Secrets) error {
-				if err := config.SaveSecrets(r.dir, s); err != nil {
-					return err
-				}
-				return config.SaveConfig(r.dir, c)
-			},
-		}
-		if err := r2.Apply(ctx, c, s); err != nil {
+		if err := r.applyR2(ctx, c, *fromStdin, *adopt); err != nil {
 			return err
 		}
 		return r.out(map[string]any{"plan": p, "done": true}, func(w io.Writer) {
 			fmt.Fprintln(w, "provisioned. A new key can take a few seconds to work\nnext: hubctl check-store")
 		})
 	}
+}
+
+// applyR2 creates what the config names and the account lacks. It takes the
+// admin token for this one run and does not keep it.
+func (r *run) applyR2(ctx context.Context, c *config.Config, fromStdin, adopt bool, only ...string) error {
+	token := r.Getenv("CLOUDFLARE_API_TOKEN")
+	if fromStdin {
+		err := r.readSecret(ctx, "admin token (hidden): ", func() (err error) {
+			token, err = bufio.NewReader(io.LimitReader(r.Stdin, 4096)).ReadString('\n')
+			return err
+		})
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return usage("this needs an admin token in $CLOUDFLARE_API_TOKEN or through --admin-token-stdin. It needs the permissions Workers R2 Storage Write and Account API Tokens Write, and it is not kept")
+	}
+	s, err := config.LoadSecrets(r.dir)
+	if err != nil {
+		return err
+	}
+	r2 := &provision.R2{
+		API: r.CloudflareAPI, Token: token, Adopt: adopt, Only: only, Log: r.progress,
+		Save: func(c *config.Config, s *config.Secrets) error {
+			if err := config.SaveSecrets(r.dir, s); err != nil {
+				return err
+			}
+			return config.SaveConfig(r.dir, c)
+		},
+	}
+	return r2.Apply(ctx, c, s)
 }
 
 func (r *run) storageKey() func(context.Context) error {
@@ -179,6 +185,9 @@ func (r *run) storageKey() func(context.Context) error {
 		}
 		known := c.Storage.CredentialRef == *ref
 		for _, s := range c.Spaces {
+			known = known || s.CredentialRef == *ref
+		}
+		for _, s := range c.Spares {
 			known = known || s.CredentialRef == *ref
 		}
 		if !known {
@@ -248,6 +257,13 @@ func (r *run) containers(ctx context.Context, only string) (*config.Config, []co
 			out = append(out, container{name: sp.Slug + " (locked)", store: locked, locked: true, chain: true})
 		}
 	}
+	// The config does not know which space a spare became, so a spare goes
+	// by its credential's name.
+	for _, sp := range c.Spares {
+		if store := set.Spares[sp.Container]; store != nil && (only == "" || only == sp.CredentialRef) {
+			out = append(out, container{name: sp.CredentialRef, store: store, chain: true})
+		}
+	}
 	if len(out) == 0 {
 		return nil, nil, refused("there is no space named %q", only)
 	}
@@ -267,7 +283,7 @@ type checked struct {
 }
 
 func (r *run) checkStore() func(context.Context) error {
-	only := r.fs.String("space", "", "check one space, or instance. Empty checks everything")
+	only := r.fs.String("space", "", "check one space, a spare such as spare-1, or instance. Empty checks everything")
 	return func(ctx context.Context) error {
 		_, all, err := r.containers(ctx, *only)
 		if err != nil {

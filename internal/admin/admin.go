@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/alert"
 	"github.com/theorange7/foudia-context-hub/internal/identity"
 	"github.com/theorange7/foudia-context-hub/internal/notebook"
+	"github.com/theorange7/foudia-context-hub/internal/oauth"
 	"github.com/theorange7/foudia-context-hub/internal/plan"
 	"github.com/theorange7/foudia-context-hub/internal/server"
 )
@@ -26,22 +28,27 @@ type Request struct {
 	// the plan without carrying it out.
 	DryRun bool `json:"dry_run,omitempty"`
 
-	Alias  string  `json:"alias,omitempty"`
-	Tier   string  `json:"tier,omitempty"`
-	Grants []Grant `json:"grants,omitempty"`
-	Device string  `json:"device,omitempty"`
-	Vendor string  `json:"vendor,omitempty"`
-	Model  string  `json:"model,omitempty"`
-	Client string  `json:"client,omitempty"`
+	Alias   string  `json:"alias,omitempty"`
+	Curator bool    `json:"curator,omitempty"`
+	Grants  []Grant `json:"grants,omitempty"`
+	Device  string  `json:"device,omitempty"`
+	Vendor  string  `json:"vendor,omitempty"`
+	Model   string  `json:"model,omitempty"`
+	Client  string  `json:"client,omitempty"`
 	// SignIn enrols a credential with no bearer token.
 	SignIn bool `json:"sign_in,omitempty"`
 
-	// Credential is an ID, or an alias that one live credential holds.
+	// App is the ID of an app's sign-in.
+	App string `json:"app,omitempty"`
+
+	// Credential is an ID, or an alias that one live credential holds. A
+	// rename takes an alias that several hold.
 	Credential string `json:"credential,omitempty"`
 	// Remove takes the grant away instead of setting it.
 	Remove bool `json:"remove,omitempty"`
 
 	Space       string `json:"space,omitempty"`
+	Description string `json:"description,omitempty"`
 	Path        string `json:"path,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	WriteID     string `json:"write_id,omitempty"`
@@ -68,7 +75,8 @@ type Response struct {
 type Credential struct {
 	ID      string     `json:"id"`
 	Alias   string     `json:"alias"`
-	Tier    string     `json:"tier"`
+	Former  []string   `json:"former,omitempty"`
+	Curator bool       `json:"curator,omitempty"`
 	State   string     `json:"state"`
 	Grants  []Grant    `json:"grants"`
 	Device  string     `json:"device,omitempty"`
@@ -86,6 +94,45 @@ type Enrolled struct {
 	Credential Credential `json:"credential"`
 	Token      string     `json:"token,omitempty"`
 	Endpoint   string     `json:"endpoint"`
+}
+
+// App is an app that is connected through a sign-in, and the entry it uses.
+type App struct {
+	oauth.App
+	Alias  string `json:"alias"`
+	Device string `json:"device,omitempty"`
+}
+
+// Space is a space and what the owner says it is for.
+type Space struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	// Closed is when the space was closed. An open space has none.
+	Closed *time.Time `json:"closed,omitempty"`
+	// Container is where a closed space keeps its files.
+	Container string `json:"container,omitempty"`
+	// Spare says that a closed space was made from a spare.
+	Spare bool `json:"spare,omitempty"`
+}
+
+// Overview is everything the owner's page shows, in one answer.
+type Overview struct {
+	Status      Status                `json:"status"`
+	Spaces      []Space               `json:"spaces"`
+	Closed      []Space               `json:"closed"`
+	Spares      int                   `json:"spares"`
+	Credentials []Credential          `json:"credentials"`
+	Apps        []App                 `json:"apps"`
+	Connections []identity.Connection `json:"connections"`
+}
+
+// Access is what a credential may do at a path.
+type Access struct {
+	Space  string `json:"space"`
+	Path   string `json:"path,omitempty"`
+	Access string `json:"access"`
+	// Mixed says that something below the folder has other access.
+	Mixed bool `json:"mixed,omitempty"`
 }
 
 // State is one state a file has held.
@@ -139,7 +186,8 @@ func Handler(opts Options) http.Handler {
 	a := &admin{opts}
 	mux := http.NewServeMux()
 	for name, cmd := range map[string]command{
-		"status": a.status, "enrol": a.enrol, "credentials": a.credentials, "grant": a.grant, "revoke": a.revoke,
+		"status": a.status, "overview": a.overview, "access": a.access, "enrol": a.enrol, "credentials": a.credentials, "grant": a.grant, "revoke": a.revoke,
+		"rename": a.rename, "device": a.device, "apps": a.apps, "spaces": a.spaces, "describe": a.describe, "space-use": a.useSpare, "space-close": a.closeSpace, "space-reopen": a.reopenSpace, "disconnect": a.disconnect,
 		"connections": a.connections, "pause": a.pause(true), "resume": a.pause(false),
 		"history": a.history, "restore": a.restore, "purge": a.purge, "alert-test": a.alertTest,
 	} {
@@ -166,7 +214,7 @@ func serve(w http.ResponseWriter, r *http.Request, cmd command) {
 		status := http.StatusInternalServerError
 		var ref refusal
 		switch {
-		case errors.As(err, &ref), errors.Is(err, identity.ErrInvalid), errors.Is(err, notebook.ErrInvalid),
+		case errors.As(err, &ref), errors.Is(err, identity.ErrInvalid), errors.Is(err, oauth.ErrNoApp), errors.Is(err, server.ErrSpace), errors.Is(err, notebook.ErrInvalid),
 			errors.Is(err, notebook.ErrNotFound), errors.Is(err, notebook.ErrRule), errors.Is(err, notebook.ErrBadPath):
 			status = http.StatusUnprocessableEntity
 		}
@@ -195,14 +243,55 @@ func view(fn func(ctx context.Context) (any, error)) (*plan.Plan, func(context.C
 }
 
 func (a *admin) status(context.Context, Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	return view(func(context.Context) (any, error) { return a.showStatus(), nil })
+}
+
+func (a *admin) showStatus() Status {
+	live := 0
+	for _, c := range a.Registry.Credentials() {
+		if a.state(c) == "live" {
+			live++
+		}
+	}
+	return Status{Instance: a.Instance, Version: a.Version, Paused: a.Hub.Paused(), Spaces: a.Hub.SpaceSlugs(), Credentials: live}
+}
+
+func (a *admin) overview(context.Context, Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	return view(func(ctx context.Context) (any, error) {
+		return Overview{
+			Status: a.showStatus(), Spaces: a.listSpaces(), Closed: a.listClosed(), Spares: len(a.Hub.Spares()), Credentials: a.listCredentials(),
+			Apps: a.listApps(), Connections: append([]identity.Connection{}, a.Registry.Connections(ctx)...),
+		}, nil
+	})
+}
+
+// access answers from the grants alone, as the hub does on each request.
+func (a *admin) access(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	cred, err := a.Registry.Find(r.Credential)
+	if err != nil {
+		return nil, nil, err
+	}
+	g, err := a.parseGrant(Grant{Space: r.Space, Path: r.Path, Access: "none"})
+	if err != nil {
+		return nil, nil, err
+	}
 	return view(func(context.Context) (any, error) {
-		live := 0
-		for _, c := range a.Registry.Credentials() {
-			if a.state(c) == "live" {
-				live++
+		out := Access{Space: g.Space, Path: g.Path}
+		here := identity.Resolve(cred.Grants, g.Space, g.Path)
+		switch {
+		case a.state(cred) != "live":
+			here = identity.None
+		case cred.Curator:
+			here = identity.Write
+		case g.Path == "" || strings.HasSuffix(g.Path, "/"):
+			for _, have := range cred.Grants {
+				if have.Space == g.Space && strings.HasPrefix(have.Path, g.Path) && have.Access != here {
+					out.Mixed = true
+				}
 			}
 		}
-		return Status{Instance: a.Instance, Version: a.Version, Paused: a.Hub.Paused(), Spaces: a.Hub.SpaceSlugs(), Credentials: live}, nil
+		out.Access = here.String()
+		return out, nil
 	})
 }
 
@@ -218,7 +307,7 @@ func (a *admin) state(c identity.Credential) string {
 
 func (a *admin) show(c identity.Credential) Credential {
 	out := Credential{
-		ID: c.ID, Alias: c.Alias, Tier: string(c.Tier), State: a.state(c), Grants: []Grant{},
+		ID: c.ID, Alias: c.Alias, Former: c.Former, Curator: c.Curator, State: a.state(c), Grants: []Grant{},
 		Device: c.Device, Vendor: c.Vendor, Model: c.Model, Client: c.Client, SignIn: c.SignIn, Issued: c.Issued,
 	}
 	for _, g := range c.Grants {
@@ -262,7 +351,7 @@ func describe(g identity.Grant) string {
 }
 
 func (a *admin) enrol(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
-	req := identity.EnrolRequest{Alias: r.Alias, Tier: identity.Tier(r.Tier), Device: r.Device, Vendor: r.Vendor, Model: r.Model, Client: r.Client, SignIn: r.SignIn}
+	req := identity.EnrolRequest{Alias: r.Alias, Curator: r.Curator, Device: r.Device, Vendor: r.Vendor, Model: r.Model, Client: r.Client, SignIn: r.SignIn}
 	for _, g := range r.Grants {
 		parsed, err := a.parseGrant(g)
 		if err != nil {
@@ -278,17 +367,21 @@ func (a *admin) enrol(_ context.Context, r Request) (*plan.Plan, func(context.Co
 	if r.Device != "" {
 		note = "on the device " + r.Device
 	}
-	p.Add("issue a "+r.Tier+" credential", r.Alias, note)
+	what := "issue a credential"
+	if r.Curator {
+		what = "issue a curator credential, with full access to every space"
+	}
+	p.Add(what, r.Alias, note)
 	for _, g := range req.Grants {
 		p.Add("grant", describe(g), "")
 	}
-	if len(req.Grants) == 0 && req.Tier != identity.Curator {
+	if len(req.Grants) == 0 && !req.Curator {
 		p.Add("grant", "nothing", "the credential can reach nothing until you grant it something")
 	}
 	if r.SignIn {
 		p.Add("offer it to clients at sign-in", r.Alias, "it has no bearer token")
 	} else {
-		p.Add("show the bearer token once", "standard output", "the hub keeps only its hash")
+		p.Add("show the bearer token once", "in the answer", "the hub keeps only its hash")
 	}
 	return p, func(ctx context.Context) (any, error) {
 		cred, token, err := a.Registry.Enrol(ctx, req)
@@ -296,16 +389,19 @@ func (a *admin) enrol(_ context.Context, r Request) (*plan.Plan, func(context.Co
 			return nil, err
 		}
 		var grants []string
+		if cred.Curator {
+			grants = append(grants, "curator")
+		}
 		for _, g := range cred.Grants {
 			grants = append(grants, describe(g))
 		}
-		if err := a.Hub.RecordEvent(ctx, "credential_issued", cred.ID, cred.Alias, string(cred.Tier)+": "+strings.Join(grants, ", "), "ok"); err != nil {
+		if err := a.Hub.RecordEvent(ctx, "credential_issued", cred.ID, cred.Alias, strings.Join(grants, ", ")+onDevice(cred.Device), "ok"); err != nil {
 			// An enrolment with no record must not stand.
 			_ = a.Registry.Revoke(ctx, cred.ID)
 			return nil, fmt.Errorf("the enrolment could not be recorded, so it was revoked: %w", err)
 		}
 		endpoint := server.AgentPath
-		if cred.Tier == identity.Curator {
+		if cred.Curator {
 			endpoint = server.CuratorPath
 		}
 		return Enrolled{Credential: a.show(cred), Token: token, Endpoint: endpoint}, nil
@@ -313,13 +409,15 @@ func (a *admin) enrol(_ context.Context, r Request) (*plan.Plan, func(context.Co
 }
 
 func (a *admin) credentials(context.Context, Request) (*plan.Plan, func(context.Context) (any, error), error) {
-	return view(func(context.Context) (any, error) {
-		out := []Credential{}
-		for _, c := range a.Registry.Credentials() {
-			out = append(out, a.show(c))
-		}
-		return out, nil
-	})
+	return view(func(context.Context) (any, error) { return a.listCredentials(), nil })
+}
+
+func (a *admin) listCredentials() []Credential {
+	out := []Credential{}
+	for _, c := range a.Registry.Credentials() {
+		out = append(out, a.show(c))
+	}
+	return out
 }
 
 func (a *admin) connections(context.Context, Request) (*plan.Plan, func(context.Context) (any, error), error) {
@@ -374,12 +472,249 @@ func (a *admin) grant(_ context.Context, r Request) (*plan.Plan, func(context.Co
 	if err := a.Registry.CheckGrant(cred.ID, g); err != nil {
 		return nil, nil, err
 	}
-	p.Add("set a grant for "+who, describe(g), "replaces any grant on the same path and applies to its next request")
+	before := identity.Resolve(cred.Grants, g.Space, g.Path)
+	p.Add("set a grant for "+who, describe(g), "it has "+before.String()+" there now. Grants on paths below stay as they are. Applies to its next request")
 	return p, func(ctx context.Context) (any, error) {
 		if err := a.Registry.SetGrant(ctx, cred.ID, g); err != nil {
 			return nil, err
 		}
 		return recorded(map[string]string{"credential": cred.ID}, a.Hub.RecordEvent(ctx, "grant_set", cred.ID, cred.Alias, describe(g), "ok"))
+	}, nil
+}
+
+func onDevice(device string) string {
+	if device == "" {
+		return ""
+	}
+	return " on the device " + device
+}
+
+// rename changes the name of an agent, which is every live entry under it,
+// or of one entry named by its ID.
+func (a *admin) rename(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	var chosen []identity.Credential
+	joins := false
+	for _, c := range a.Registry.Credentials() {
+		if a.state(c) != "live" {
+			continue
+		}
+		if c.ID == r.Credential || c.Alias == r.Credential {
+			chosen = append(chosen, c)
+		} else if c.Alias == r.Alias {
+			joins = true
+		}
+	}
+	if len(chosen) == 0 {
+		return nil, nil, refuse("no live credential has the ID or alias %q", r.Credential)
+	}
+	p := plan.New("rename")
+	note := "notes already written keep the old name"
+	if joins {
+		note += ". An agent of that name exists, and this joins it"
+	}
+	var changes []identity.Credential
+	for _, c := range chosen {
+		if err := a.Registry.CheckRelabel(c.ID, r.Alias, c.Device); err != nil {
+			return nil, nil, err
+		}
+		if c.Alias != r.Alias {
+			changes = append(changes, c)
+			p.Add("rename "+c.Alias+" ("+c.ID+")"+onDevice(c.Device), "to "+r.Alias, note)
+		}
+	}
+	if len(changes) == 0 {
+		return p, nil, nil
+	}
+	return p, func(ctx context.Context) (any, error) {
+		for _, c := range changes {
+			if err := a.Registry.Relabel(ctx, c.ID, r.Alias, c.Device); err != nil {
+				return nil, err
+			}
+			if err := a.Hub.RecordEvent(ctx, "agent_renamed", c.ID, c.Alias, "to "+r.Alias, "ok"); err != nil {
+				return recorded(nil, err)
+			}
+		}
+		return map[string]int{"renamed": len(changes)}, nil
+	}, nil
+}
+
+func (a *admin) device(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	cred, err := a.Registry.Find(r.Credential)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := a.Registry.CheckRelabel(cred.ID, cred.Alias, r.Device); err != nil {
+		return nil, nil, err
+	}
+	p := plan.New("device")
+	if cred.Device == r.Device {
+		return p, nil, nil
+	}
+	label := func(s string) string {
+		if s == "" {
+			return "no device"
+		}
+		return s
+	}
+	change := "from " + label(cred.Device) + " to " + label(r.Device)
+	p.Add("change the device label of "+cred.Alias+" ("+cred.ID+")", change, "its access stays the same")
+	return p, func(ctx context.Context) (any, error) {
+		if err := a.Registry.Relabel(ctx, cred.ID, cred.Alias, r.Device); err != nil {
+			return nil, err
+		}
+		return recorded(map[string]string{"credential": cred.ID}, a.Hub.RecordEvent(ctx, "device_changed", cred.ID, cred.Alias, change, "ok"))
+	}, nil
+}
+
+func (a *admin) listApps() []App {
+	entries := map[string]identity.Credential{}
+	for _, c := range a.Registry.Credentials() {
+		entries[c.ID] = c
+	}
+	out := []App{}
+	for _, app := range a.Hub.Apps() {
+		c := entries[app.Credential]
+		out = append(out, App{App: app, Alias: c.Alias, Device: c.Device})
+	}
+	return out
+}
+
+func (a *admin) apps(context.Context, Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	return view(func(context.Context) (any, error) { return a.listApps(), nil })
+}
+
+func (a *admin) disconnect(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	var app App
+	for _, have := range a.listApps() {
+		if have.ID == r.App {
+			app = have
+		}
+	}
+	if app.ID == "" {
+		return nil, nil, refuse("no app is connected under the ID %q. Run hubctl apps to list them", r.App)
+	}
+	p := plan.New("disconnect")
+	p.Add("disconnect", app.Name+", which acts as "+app.Alias+onDevice(app.Device), "its next request is refused until you allow it again. The credential and its other apps carry on")
+	return p, func(ctx context.Context) (any, error) {
+		if err := a.Hub.Disconnect(ctx, app.ID); err != nil {
+			return nil, err
+		}
+		return recorded(map[string]string{"app": app.ID}, a.Hub.RecordEvent(ctx, "app_disconnected", app.Credential, app.Alias, strings.TrimPrefix(app.Client+": "+app.Name, ": "), "ok"))
+	}, nil
+}
+
+func (a *admin) spaces(context.Context, Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	return view(func(context.Context) (any, error) { return append(a.listSpaces(), a.listClosed()...), nil })
+}
+
+func (a *admin) listSpaces() []Space {
+	out := []Space{}
+	for _, slug := range a.Hub.SpaceSlugs() {
+		out = append(out, Space{Name: slug, Description: a.Hub.Description(slug)})
+	}
+	return out
+}
+
+func (a *admin) listClosed() []Space {
+	out := []Space{}
+	for _, s := range a.Hub.ClosedSpaces() {
+		out = append(out, Space{Name: s.Name, Description: a.Hub.Description(s.Name), Closed: &s.Since, Container: s.Container, Spare: s.Spare})
+	}
+	return out
+}
+
+// useSpare makes a space from a spare container.
+func (a *admin) useSpare(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	if err := a.Hub.CheckNewSpace(r.Space, r.Description); err != nil {
+		return nil, nil, err
+	}
+	p := plan.New("space use")
+	p.Add("add the space", r.Space, fmt.Sprintf("in a spare bucket of its own, with %d left after it. No agent can use it until you grant access", len(a.Hub.Spares())-1))
+	return p, func(ctx context.Context) (any, error) {
+		// An old grant on the name would let someone in.
+		if err := a.Registry.ClearSpace(ctx, r.Space); err != nil {
+			return nil, err
+		}
+		container, err := a.Hub.AddSpace(ctx, r.Space, r.Description)
+		if err != nil {
+			return nil, err
+		}
+		return recorded(map[string]string{"space": r.Space, "container": container}, a.Hub.RecordEvent(ctx, "space_added", "", identity.OwnerAlias, r.Space+": in "+container, "ok"))
+	}, nil
+}
+
+func (a *admin) closeSpace(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	p := plan.New("space close")
+	closed := slices.ContainsFunc(a.Hub.ClosedSpaces(), func(s server.ClosedSpace) bool { return s.Name == r.Space })
+	if !closed {
+		if err := a.Hub.CheckCloseSpace(r.Space); err != nil {
+			return nil, nil, err
+		}
+		p.Add("close the space", r.Space, "no agent can read or write there from the next request on. Its files stay, and you can reopen it")
+	}
+	// A close that stopped part way leaves grants behind.
+	if n := a.Registry.Holding(r.Space); n > 0 {
+		p.Add("take away all access to it", counted(n, "credential"), "a reopened space starts with no access for anyone")
+	}
+	if len(p.Steps) == 0 {
+		return p, nil, nil
+	}
+	return p, func(ctx context.Context) (any, error) {
+		if !closed {
+			if err := a.Hub.CloseSpace(ctx, r.Space); err != nil {
+				return nil, err
+			}
+		}
+		if err := a.Registry.ClearSpace(ctx, r.Space); err != nil {
+			return nil, fmt.Errorf("the space is closed, and some access to it is still on file. Close it again to clear that: %w", err)
+		}
+		return recorded(map[string]string{"space": r.Space}, a.Hub.RecordEvent(ctx, "space_closed", "", identity.OwnerAlias, r.Space, "ok"))
+	}, nil
+}
+
+func (a *admin) reopenSpace(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	if !slices.ContainsFunc(a.Hub.ClosedSpaces(), func(s server.ClosedSpace) bool { return s.Name == r.Space }) {
+		return nil, nil, refuse("there is no closed space named %q", r.Space)
+	}
+	p := plan.New("space reopen")
+	p.Add("serve the space again", r.Space, "with the files it had. No agent can use it until you grant access")
+	return p, func(ctx context.Context) (any, error) {
+		if err := a.Registry.ClearSpace(ctx, r.Space); err != nil {
+			return nil, err
+		}
+		if err := a.Hub.ReopenSpace(ctx, r.Space); err != nil {
+			return nil, err
+		}
+		return recorded(map[string]string{"space": r.Space}, a.Hub.RecordEvent(ctx, "space_reopened", "", identity.OwnerAlias, r.Space, "ok"))
+	}, nil
+}
+
+func counted(n int, what string) string {
+	if n != 1 {
+		what += "s"
+	}
+	return fmt.Sprintf("%d %s", n, what)
+}
+
+func (a *admin) describe(_ context.Context, r Request) (*plan.Plan, func(context.Context) (any, error), error) {
+	if _, ok := a.Hub.Space(r.Space); !ok {
+		return nil, nil, refuse("there is no space named %q. The spaces are %s", r.Space, strings.Join(a.Hub.SpaceSlugs(), ", "))
+	}
+	if err := server.CheckDescription(r.Description); err != nil {
+		return nil, nil, refusal{err}
+	}
+	p := plan.New("space describe")
+	before := a.Hub.Description(r.Space)
+	if before == r.Description {
+		return p, nil, nil
+	}
+	change := fmt.Sprintf("from %q to %q", before, r.Description)
+	p.Add("change the description of "+r.Space, change, "every agent that can use the space sees it")
+	return p, func(ctx context.Context) (any, error) {
+		if err := a.Hub.Describe(ctx, r.Space, r.Description); err != nil {
+			return nil, err
+		}
+		return recorded(map[string]string{"space": r.Space}, a.Hub.RecordEvent(ctx, "space_described", "", identity.OwnerAlias, r.Space+": "+change, "ok"))
 	}, nil
 }
 

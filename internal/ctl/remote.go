@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
@@ -22,23 +23,20 @@ import (
 	"github.com/theorange7/foudia-context-hub/internal/plan"
 )
 
-// ask sends one admin command to the running hub.
-func (r *run) ask(ctx context.Context, command string, req admin.Request, result any) (*plan.Plan, error) {
+// send posts one admin command to the hub's socket and returns its answer
+// with the HTTP status.
+func (r *run) send(ctx context.Context, command string, body []byte) (int, *admin.Response, error) {
 	path := config.ContainerSocket
 	// In a container there is no config directory, and the socket has one
 	// fixed place.
 	if exists(filepath.Join(r.dir, config.HubFile)) || !exists(path) {
 		c, err := r.loadConfig()
 		if err != nil {
-			return nil, err
+			return 0, nil, err
 		}
 		if path, err = c.SocketPath(r.dir); err != nil {
-			return nil, coded{ExitRefused, err}
+			return 0, nil, coded{ExitRefused, err}
 		}
-	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
 	}
 	client := &http.Client{
 		Timeout: 60 * time.Second,
@@ -49,28 +47,49 @@ func (r *run) ask(ctx context.Context, command string, req admin.Request, result
 			},
 		},
 	}
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://hub/v1/"+command, bytes.NewReader(body))
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://hub/v1/"+url.PathEscape(command), bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	resp, err := client.Do(hreq)
 	if err != nil {
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" {
-			return nil, coded{ExitNoHub, fmt.Errorf("the hub does not answer at %s. Is it running?", path)}
+			return 0, nil, coded{ExitNoHub, fmt.Errorf("the hub does not answer at %s. Is it running?", path)}
 		}
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	var ans admin.Response
-	if err := json.NewDecoder(resp.Body).Decode(&ans); err != nil {
-		return nil, fmt.Errorf("the hub's answer (HTTP %d) does not parse: %w", resp.StatusCode, err)
+	ans := &admin.Response{}
+	if err := json.NewDecoder(resp.Body).Decode(ans); err != nil {
+		return 0, nil, fmt.Errorf("the hub's answer (HTTP %d) does not parse: %w", resp.StatusCode, err)
 	}
-	switch {
-	case resp.StatusCode == http.StatusUnprocessableEntity:
-		return nil, coded{ExitRefused, errors.New(ans.Error)}
-	case resp.StatusCode != http.StatusOK:
-		return nil, errors.New(ans.Error)
+	return resp.StatusCode, ans, nil
+}
+
+// answered turns a refusal or a failure in the hub's answer into an error.
+func answered(status int, ans *admin.Response) error {
+	switch status {
+	case http.StatusOK:
+		return nil
+	case http.StatusUnprocessableEntity:
+		return coded{ExitRefused, errors.New(ans.Error)}
+	}
+	return errors.New(ans.Error)
+}
+
+// ask sends one admin command to the running hub.
+func (r *run) ask(ctx context.Context, command string, req admin.Request, result any) (*plan.Plan, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	status, ans, err := r.send(ctx, command, body)
+	if err != nil {
+		return nil, err
+	}
+	if err := answered(status, ans); err != nil {
+		return nil, err
 	}
 	if result != nil && ans.Result != nil {
 		if err := json.Unmarshal(ans.Result, result); err != nil {
@@ -156,18 +175,18 @@ func parseGrant(s string) (admin.Grant, error) {
 func (r *run) enrol() func(context.Context) error {
 	var grants list
 	alias := r.fs.String("alias", "", "the name other agents see")
-	tier := r.fs.String("tier", "", "reader, writer or curator")
+	curator := r.fs.Bool("curator", false, "give full access to every space, at the curator's own endpoint")
 	r.fs.Var(&grants, "grant", "a grant, as read:home or write:home:projects/garden/. Repeat it for more")
-	device := r.fs.String("device", "", "where the agent runs. Shown only in hubctl")
+	device := r.fs.String("device", "", "where the agent runs, such as laptop. No agent sees it")
 	vendor := r.fs.String("vendor", "", "the agent's vendor. Shown only in hubctl")
 	model := r.fs.String("model", "", "the agent's model. Shown only in hubctl")
 	client := r.fs.String("client", "", "the agent's client. Shown only in hubctl")
 	signIn := r.fs.Bool("sign-in", false, "issue no bearer token. A client binds to the credential when you sign in and pick it")
 	return func(ctx context.Context) error {
-		if err := r.need("alias", "tier"); err != nil {
+		if err := r.need("alias"); err != nil {
 			return err
 		}
-		req := admin.Request{DryRun: r.dryRun, Alias: *alias, Tier: *tier, Device: *device, Vendor: *vendor, Model: *model, Client: *client, SignIn: *signIn}
+		req := admin.Request{DryRun: r.dryRun, Alias: *alias, Curator: *curator, Device: *device, Vendor: *vendor, Model: *model, Client: *client, SignIn: *signIn}
 		for _, s := range grants {
 			g, err := parseGrant(s)
 			if err != nil {
@@ -184,7 +203,7 @@ func (r *run) enrol() func(context.Context) error {
 			return r.showPlan(p)
 		}
 		return r.out(e, func(w io.Writer) {
-			fmt.Fprintf(w, "enrolled %s as a %s, credential %s\nendpoint path: %s\n", e.Credential.Alias, e.Credential.Tier, e.Credential.ID, e.Endpoint)
+			fmt.Fprintf(w, "enrolled %s, credential %s\nendpoint path: %s\n", e.Credential.Alias, e.Credential.ID, e.Endpoint)
 			if e.Credential.Expires != nil {
 				fmt.Fprintf(w, "expires: %s\n", when(*e.Credential.Expires))
 			}
@@ -209,9 +228,12 @@ func (r *run) credentials() func(context.Context) error {
 	return func(ctx context.Context) error {
 		list := []admin.Credential{}
 		return r.view(ctx, "credentials", admin.Request{}, &list, func(w io.Writer) {
-			rows := [][]string{{"ID", "ALIAS", "TIER", "STATE", "REACHED BY", "DEVICE", "GRANTS"}}
+			rows := [][]string{{"ID", "ALIAS", "DEVICE", "STATE", "REACHED BY", "ACCESS", "EARLIER NAMES"}}
 			for _, c := range list {
 				var gs []string
+				if c.Curator {
+					gs = append(gs, "curator")
+				}
 				for _, g := range c.Grants {
 					gs = append(gs, grantText(g))
 				}
@@ -219,7 +241,7 @@ func (r *run) credentials() func(context.Context) error {
 				if c.SignIn {
 					by = "sign-in"
 				}
-				rows = append(rows, []string{c.ID, c.Alias, c.Tier, c.State, by, dash(c.Device), dash(strings.Join(gs, " "))})
+				rows = append(rows, []string{c.ID, c.Alias, dash(c.Device), c.State, by, dash(strings.Join(gs, " ")), dash(strings.Join(c.Former, " "))})
 			}
 			table(w, rows...)
 		})
@@ -230,9 +252,9 @@ func (r *run) connections() func(context.Context) error {
 	return func(ctx context.Context) error {
 		list := []identity.Connection{}
 		return r.view(ctx, "connections", admin.Request{}, &list, func(w io.Writer) {
-			rows := [][]string{{"ALIAS", "CREDENTIAL", "ADDRESS", "CLIENT", "FIRST SEEN", "LAST SEEN"}}
+			rows := [][]string{{"ALIAS", "DEVICE", "CREDENTIAL", "ADDRESS", "CLIENT", "FIRST SEEN", "LAST SEEN"}}
 			for _, c := range list {
-				rows = append(rows, []string{c.Alias, c.CredentialID, c.Address, dash(c.ClientName), when(c.FirstSeen), when(c.LastSeen)})
+				rows = append(rows, []string{c.Alias, dash(c.Device), c.CredentialID, c.Address, dash(c.ClientName), when(c.FirstSeen), when(c.LastSeen)})
 			}
 			table(w, rows...)
 		})
@@ -259,6 +281,73 @@ func (r *run) grant() func(context.Context) error {
 			return err
 		}
 		return r.change(ctx, "grant", admin.Request{Credential: *cred, Grants: []admin.Grant{g}, Remove: *remove != ""}, "done. It applies to the credential's next request")
+	}
+}
+
+func (r *run) access() func(context.Context) error {
+	cred := r.fs.String("credential", "", "the credential's ID, or its alias when only one holds it")
+	space := r.fs.String("space", "", "the space")
+	path := r.fs.String("path", "", "a file or folder inside the space. Empty asks about the whole space")
+	return func(ctx context.Context) error {
+		if err := r.need("credential", "space"); err != nil {
+			return err
+		}
+		var a admin.Access
+		return r.view(ctx, "access", admin.Request{Credential: *cred, Space: *space, Path: *path}, &a, func(w io.Writer) {
+			fmt.Fprintf(w, "%s on %s\n", a.Access, strings.TrimSuffix(a.Space+":"+a.Path, ":"))
+			if a.Mixed {
+				fmt.Fprintln(w, "something below it has other access")
+			}
+		})
+	}
+}
+
+func (r *run) rename() func(context.Context) error {
+	agent := r.fs.String("agent", "", "the agent's name now, or the ID of one credential to rename alone")
+	to := r.fs.String("to", "", "the new name. Other agents see it")
+	return func(ctx context.Context) error {
+		if err := r.need("agent", "to"); err != nil {
+			return err
+		}
+		return r.change(ctx, "rename", admin.Request{Credential: *agent, Alias: *to}, "renamed. New notes carry the new name")
+	}
+}
+
+func (r *run) device() func(context.Context) error {
+	cred := r.fs.String("credential", "", "the credential's ID, or its alias when only one holds it")
+	set := r.fs.String("set", "", "the new label, such as laptop")
+	remove := r.fs.Bool("remove", false, "take the label away")
+	return func(ctx context.Context) error {
+		if err := r.need("credential"); err != nil {
+			return err
+		}
+		if (*set == "") != *remove {
+			return usage("give either --set or --remove")
+		}
+		return r.change(ctx, "device", admin.Request{Credential: *cred, Device: *set}, "done")
+	}
+}
+
+func (r *run) apps() func(context.Context) error {
+	return func(ctx context.Context) error {
+		list := []admin.App{}
+		return r.view(ctx, "apps", admin.Request{}, &list, func(w io.Writer) {
+			rows := [][]string{{"APP ID", "APP", "ALIAS", "DEVICE", "CREDENTIAL", "SINCE", "LAST REFRESH"}}
+			for _, a := range list {
+				rows = append(rows, []string{a.ID, dash(a.Name), a.Alias, dash(a.Device), a.Credential, when(a.Since), when(a.Refreshed)})
+			}
+			table(w, rows...)
+		})
+	}
+}
+
+func (r *run) disconnect() func(context.Context) error {
+	app := r.fs.String("app", "", "the app ID, from hubctl apps")
+	return func(ctx context.Context) error {
+		if err := r.need("app"); err != nil {
+			return err
+		}
+		return r.change(ctx, "disconnect", admin.Request{App: *app}, "disconnected. Its next request is refused")
 	}
 }
 

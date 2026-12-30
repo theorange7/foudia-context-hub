@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context hub</title>
+<link rel="stylesheet" href="/app.css">
+<body>
+<header>
+  <div>
+    <h1 id="instance">Context hub</h1>
+    <p id="where"></p>
+  </div>
+  <div class="actions">
+    <button id="reload" type="button">Reload</button>
+    <button id="add" type="button" class="primary" disabled>New entry</button>
+  </div>
+</header>
+<p id="notice" role="status" hidden></p>
+<main id="main" aria-busy="true"><p class="quiet">Asking the hub.</p></main>
+<dialog id="dialog"></dialog>
+<noscript><p>This page needs JavaScript.</p></noscript>
+<script src="/app.js"></script>
+</body>
+</html>

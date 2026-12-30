@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,6 +41,8 @@ type Env struct {
 	Version        string
 	// CloudflareAPI overrides the management API's address, for tests.
 	CloudflareAPI string
+	// HTTP overrides the client that wakes a hosted hub, for tests.
+	HTTP *http.Client
 }
 
 // coded is an error with an exit code.
@@ -70,28 +73,42 @@ type cmd struct {
 }
 
 var commands = map[string]cmd{
-	"init":        {"write a new instance's config directory", (*run).init},
-	"provision":   {"create the containers, their locks and one key for each", (*run).provision},
-	"storage-key": {"load one storage key from standard input", (*run).storageKey},
-	"sign-in":     {"let clients sign in through a browser, with GitHub proving it is you", (*run).signIn},
-	"alerts":      {"send alerts to a Telegram chat", (*run).alerts},
-	"cloudflare":  {"write the secrets file that deploys this instance to Cloudflare", (*run).cloudflare},
-	"check-store": {"check the live store against the storage contract", (*run).checkStore},
-	"verify-log":  {"walk the audit chains and report the first break", (*run).verifyLog},
-	"install":     {"install a hub binary and its launchd or systemd unit", (*run).install},
-	"rollback":    {"go back to the previous hub binary", (*run).rollback},
-	"status":      {"show the running hub's state", (*run).status},
-	"enrol":       {"issue a credential for an agent and show its token once", (*run).enrol},
-	"credentials": {"list the credentials", (*run).credentials},
-	"grant":       {"set or remove one grant", (*run).grant},
-	"revoke":      {"revoke one credential", (*run).revoke},
-	"connections": {"show what has connected, from where and when", (*run).connections},
-	"pause":       {"refuse agents' writes", (*run).pause},
-	"resume":      {"accept writes again", (*run).resume},
-	"history":     {"list the states a file has held", (*run).history},
-	"restore":     {"return a file to an earlier state", (*run).restore},
-	"purge":       {"delete a file from trash", (*run).purge},
-	"alert-test":  {"send each alert once, as a test", (*run).alertTest},
+	"init":           {"write a new instance's config directory", (*run).init},
+	"provision":      {"create the containers, their locks and one key for each", (*run).provision},
+	"storage-key":    {"load one storage key from standard input", (*run).storageKey},
+	"sign-in":        {"let clients sign in through a browser, with GitHub proving it is you", (*run).signIn},
+	"alerts":         {"send alerts to a Telegram chat", (*run).alerts},
+	"cloudflare":     {"write the secrets file that deploys this instance to Cloudflare", (*run).cloudflare},
+	"check-store":    {"check the live store against the storage contract", (*run).checkStore},
+	"verify-log":     {"walk the audit chains and report the first break", (*run).verifyLog},
+	"install":        {"install a hub binary and its launchd or systemd unit", (*run).install},
+	"rollback":       {"go back to the previous hub binary", (*run).rollback},
+	"status":         {"show the running hub's state", (*run).status},
+	"enrol":          {"issue a credential for an agent and show its token once", (*run).enrol},
+	"credentials":    {"list the credentials", (*run).credentials},
+	"spaces":         {"list the spaces and what each is for", (*run).spaces},
+	"space add":      {"create a space: its bucket, locks and key", (*run).spaceAdd},
+	"space describe": {"say what a space is for", (*run).spaceDescribe},
+	"space spares":   {"make empty buckets that the running hub can turn into spaces", (*run).spaceSpares},
+	"space use":      {"make a space from a spare bucket, with no restart", (*run).spaceUse},
+	"space close":    {"stop serving a space and keep its files", (*run).spaceClose},
+	"space reopen":   {"serve a closed space again", (*run).spaceReopen},
+	"rename":         {"change an agent's name", (*run).rename},
+	"device":         {"change the device label of one credential", (*run).device},
+	"apps":           {"list the apps that are signed in", (*run).apps},
+	"disconnect":     {"end one app's sign-in", (*run).disconnect},
+	"access":         {"say what a credential may do at a path", (*run).access},
+	"ui":             {"open a page on this computer to manage agents and spaces", (*run).ui},
+	"call":           {"send one admin request, for hubctl ui to reach a hosted hub", (*run).call},
+	"grant":          {"set or remove one grant", (*run).grant},
+	"revoke":         {"revoke one credential", (*run).revoke},
+	"connections":    {"show what has connected, from where and when", (*run).connections},
+	"pause":          {"refuse agents' writes", (*run).pause},
+	"resume":         {"accept writes again", (*run).resume},
+	"history":        {"list the states a file has held", (*run).history},
+	"restore":        {"return a file to an earlier state", (*run).restore},
+	"purge":          {"delete a file from trash", (*run).purge},
+	"alert-test":     {"send each alert once, as a test", (*run).alertTest},
 }
 
 // Commands lists the command names in order.
@@ -107,7 +124,7 @@ func Commands() []string {
 func help(w io.Writer) {
 	fmt.Fprint(w, "usage: hubctl <command> [flags]\n\ncommands:\n")
 	for _, name := range Commands() {
-		fmt.Fprintf(w, "  %-12s %s\n", name, commands[name].summary)
+		fmt.Fprintf(w, "  %-14s %s\n", name, commands[name].summary)
 	}
 	fmt.Fprint(w, `
 every command takes:
@@ -135,6 +152,10 @@ func Main(ctx context.Context, args []string, env Env) int {
 	case "version", "-version", "--version":
 		fmt.Fprintln(env.Stdout, "hubctl", env.Version)
 		return ExitOK
+	}
+	if len(args) > 1 && args[0] == "space" {
+		// The one group of commands: its name and the next word are one.
+		args = append([]string{args[0] + " " + args[1]}, args[2:]...)
 	}
 	c, ok := commands[args[0]]
 	if !ok {

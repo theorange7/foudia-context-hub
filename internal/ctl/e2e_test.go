@@ -237,8 +237,8 @@ func TestFreshInstanceFromHubctlAlone(t *testing.T) {
 	contains(t, m.ctl(ctl.ExitOK, "check-store"), "a create-only write lands once", "audit/ unproven")
 
 	stop := m.start()
-	agent := m.enrol("--alias", "writer-one", "--tier", "writer", "--grant", "write:home", "--device", "test-laptop")
-	other := m.enrol("--alias", "reader-one", "--tier", "reader", "--grant", "read:home")
+	agent := m.enrol("--alias", "writer-one", "--grant", "write:home", "--device", "test-laptop")
+	other := m.enrol("--alias", "reader-one", "--grant", "read:home")
 	in, body := m.call(agent.Token, "check_in", map[string]any{"space": "home", "intent": "try the hub"})
 	contains(t, body, "writer-one")
 	page := map[string]any{"session": in["session"], "write_id": "write-0001", "path": "plan.md", "text": "first text"}
@@ -282,7 +282,7 @@ func TestFreshInstanceFromHubctlAlone(t *testing.T) {
 
 	// A grant and its removal apply to the next request.
 	garden := map[string]any{"space": "work", "path": "plan.md"}
-	m.ctl(ctl.ExitRefused, "grant", "--credential", "reader-one", "--set", "write:work")
+	m.ctl(ctl.ExitRefused, "grant", "--credential", "reader-one", "--set", "write:nowhere")
 	m.ctl(ctl.ExitOK, "grant", "--credential", "reader-one", "--set", "none:home")
 	_, body = m.call(other.Token, "read", map[string]any{"space": "home", "path": "plan.md"})
 	contains(t, body, "not found")
@@ -331,7 +331,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 	m.ctl(ctl.ExitOK, "provision")
 
 	m.start()
-	agent := m.enrol("--alias", "writer-one", "--tier", "writer", "--grant", "write:home")
+	agent := m.enrol("--alias", "writer-one", "--grant", "write:home")
 	in, _ := m.call(agent.Token, "check_in", map[string]any{"space": "home", "intent": "set the scene"})
 	first, _ := m.call(agent.Token, "edit_page", map[string]any{"session": in["session"], "write_id": "write-0001", "path": "plan.md", "text": "one"})
 	fp := first["fingerprint"].(string)
@@ -356,28 +356,42 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 	}
 
 	dry := map[string][]string{
-		"init":        nil, // checked above, before the instance existed
-		"provision":   {},
-		"storage-key": {"--ref", "instance"},
-		"sign-in":     {"--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242"},
-		"alerts":      {"--chat-id", "42"},
-		"cloudflare":  {},
-		"check-store": {},
-		"verify-log":  {},
-		"install":     {"--binary", m.hub, "--root", root, "--unit-dir", units, "--start"},
-		"rollback":    {"--root", root, "--unit-dir", units, "--start"},
-		"status":      {},
-		"enrol":       {"--alias", "writer-two", "--tier", "writer", "--grant", "write:home:projects/garden"},
-		"credentials": {},
-		"grant":       {"--credential", "writer-one", "--set", "read:work"},
-		"revoke":      {"--credential", "writer-one"},
-		"connections": {},
-		"pause":       {},
-		"resume":      {},
-		"history":     {"--space", "home", "--path", "plan.md"},
-		"restore":     {"--space", "home", "--path", "plan.md", "--fingerprint", fp},
-		"purge":       {"--space", "home", "--path", "trash/old.md"},
-		"alert-test":  {},
+		"init":           nil, // checked above, before the instance existed
+		"provision":      {},
+		"storage-key":    {"--ref", "instance"},
+		"sign-in":        {"--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242"},
+		"alerts":         {"--chat-id", "42"},
+		"cloudflare":     {},
+		"check-store":    {},
+		"verify-log":     {},
+		"install":        {"--binary", m.hub, "--root", root, "--unit-dir", units, "--start"},
+		"rollback":       {"--root", root, "--unit-dir", units, "--start"},
+		"status":         {},
+		"enrol":          {"--alias", "writer-two", "--grant", "write:home:projects/garden"},
+		"credentials":    {},
+		"grant":          {"--credential", "writer-one", "--set", "read:work"},
+		"revoke":         {"--credential", "writer-one"},
+		"spaces":         {},
+		"ui":             {},
+		"call":           {"--command", "status", "--request", "e30"},
+		"access":         {"--credential", "scribe", "--space", "home"},
+		"space add":      {"--name", "garden"},
+		"space spares":   {"--add", "2"},
+		"space use":      nil, // checked in TestOwnerUsesASpare, where there is one
+		"space close":    {"--name", "work"},
+		"space reopen":   nil, // checked there too
+		"space describe": {"--name", "work", "--text", "for work"},
+		"rename":         {"--agent", "writer-one", "--to", "writer-two"},
+		"device":         {"--credential", "writer-one", "--set", "laptop"},
+		"apps":           {},
+		"disconnect":     nil, // checked in TestOwnerChangesAnAgent, where an app is signed in
+		"connections":    {},
+		"pause":          {},
+		"resume":         {},
+		"history":        {"--space", "home", "--path", "plan.md"},
+		"restore":        {"--space", "home", "--path", "plan.md", "--fingerprint", fp},
+		"purge":          {"--space", "home", "--path", "trash/old.md"},
+		"alert-test":     {},
 	}
 	disk, cloud := m.files(), m.cloud.Snapshot()
 	for _, name := range ctl.Commands() {
@@ -392,12 +406,12 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := *m
 			m.t = t
-			contains(t, m.ctl(ctl.ExitOK, append([]string{name, "--dry-run"}, args...)...), "plan for "+name, "dry run: nothing was changed")
+			contains(t, m.ctl(ctl.ExitOK, append(append(strings.Fields(name), "--dry-run"), args...)...), "plan for "+name, "dry run: nothing was changed")
 			var out struct {
 				DryRun bool `json:"dry_run"`
 				Plan   *struct{ Command string }
 			}
-			if err := json.Unmarshal([]byte(m.ctl(ctl.ExitOK, append([]string{name, "--dry-run", "--json"}, args...)...)), &out); err != nil || !out.DryRun || out.Plan == nil || out.Plan.Command != name {
+			if err := json.Unmarshal([]byte(m.ctl(ctl.ExitOK, append(append(strings.Fields(name), "--dry-run", "--json"), args...)...)), &out); err != nil || !out.DryRun || out.Plan == nil || out.Plan.Command != name {
 				t.Errorf("JSON plan = %+v, %v", out, err)
 			}
 			if got := m.files(); got != disk {
@@ -408,7 +422,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 			}
 		})
 	}
-	contains(t, m.ctl(ctl.ExitOK, "enrol", "--dry-run", "--alias", "x-1", "--tier", "writer", "--grant", "write:home:projects/garden"), "write on home:projects/garden/")
+	contains(t, m.ctl(ctl.ExitOK, "enrol", "--dry-run", "--alias", "x-1", "--grant", "write:home:projects/garden"), "write on home:projects/garden/")
 }
 
 // files fingerprints every file under the machine's home.
@@ -521,6 +535,242 @@ func TestSignInSettings(t *testing.T) {
 	}
 }
 
+// The owner adds a space to an instance that has data. Only the new bucket
+// is touched, and nobody can use the space until it is granted.
+func TestOwnerAddsASpace(t *testing.T) {
+	m := newMachine(t)
+	m.buildHub()
+	m.ctl(ctl.ExitOK, m.init()...)
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	m.ctl(ctl.ExitOK, "provision")
+	m.ctl(ctl.ExitUsage, "space")
+	m.ctl(ctl.ExitUsage, "space", "add")
+	m.ctl(ctl.ExitRefused, "space", "add", "--name", "work")
+	m.ctl(ctl.ExitRefused, "space", "add", "--name", "Not a slug")
+	before := len(m.cloud.Changes())
+	delete(m.env, "CLOUDFLARE_API_TOKEN")
+	m.ctl(ctl.ExitUsage, "space", "add", "--name", "garden")
+	m.env["CLOUDFLARE_API_TOKEN"] = "a-made-up-wrong-token"
+	if out := m.ctl(ctl.ExitFailed, "space", "add", "--name", "garden"); strings.Contains(out, "half made") {
+		t.Errorf("nothing was made: %s", out)
+	}
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	contains(t, m.ctl(ctl.ExitOK, "space", "add", "--name", "garden"), "context-hub-demo-space-garden: created", "next: hubctl check-store --space garden")
+	for _, c := range m.cloud.Changes()[before:] {
+		if strings.Contains(c, "instance") || strings.Contains(c, "space-home") || strings.Contains(c, "space-work") {
+			t.Errorf("adding a space made the change %q", c)
+		}
+	}
+	m.ctl(ctl.ExitRefused, "space", "add", "--name", "garden")
+	for _, name := range []string{"hub.json", "secrets.json"} {
+		if data, err := os.ReadFile(filepath.Join(m.dir, name)); err != nil || bytes.Contains(data, []byte(fakecloud.AdminToken)) {
+			t.Errorf("%s holds the admin token, or cannot be read: %v", name, err)
+		}
+	}
+
+	// A run that stopped before the key was saved is picked up again.
+	path := filepath.Join(m.dir, "secrets.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secrets map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(data, &secrets); err != nil {
+		t.Fatal(err)
+	}
+	delete(secrets["storage"], "space-garden")
+	if data, err = json.Marshal(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, m.ctl(ctl.ExitFailed, "space", "add", "--name", "garden"), "half made", "--adopt")
+	m.ctl(ctl.ExitOK, "space", "add", "--name", "garden", "--adopt")
+	contains(t, m.ctl(ctl.ExitOK, "check-store", "--space", "garden"), "a create-only write lands once")
+
+	m.start()
+	agent := m.enrol("--alias", "scribe", "--grant", "write:home")
+	if _, body := m.call(agent.Token, "spaces", map[string]any{}); strings.Contains(body, "garden") {
+		t.Errorf("an agent without access hears of the new space: %s", body)
+	}
+	m.ctl(ctl.ExitUsage, "space", "describe", "--name", "garden")
+	m.ctl(ctl.ExitRefused, "space", "describe", "--name", "nowhere", "--text", "x")
+	m.ctl(ctl.ExitOK, "space", "describe", "--name", "garden", "--text", "Beds and seeds")
+	contains(t, m.ctl(ctl.ExitOK, "spaces"), "garden", "Beds and seeds", "home", "work")
+	m.ctl(ctl.ExitOK, "grant", "--credential", "scribe", "--set", "read:garden")
+	_, body := m.call(agent.Token, "spaces", map[string]any{})
+	contains(t, body, `"name":"garden"`, "Beds and seeds", `"access":"read"`)
+}
+
+// The owner makes spares once. The running hub turns one into a space, and
+// closes and reopens it, with no admin token.
+func TestOwnerUsesASpare(t *testing.T) {
+	m := newMachine(t)
+	m.buildHub()
+	m.ctl(ctl.ExitOK, m.init()...)
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	m.ctl(ctl.ExitOK, "provision")
+	m.ctl(ctl.ExitUsage, "space", "spares")
+	m.ctl(ctl.ExitUsage, "space", "spares", "--add", "11")
+	before := len(m.cloud.Changes())
+	contains(t, m.ctl(ctl.ExitOK, "space", "spares", "--add", "1"), "context-hub-demo-spare-1: created")
+	contains(t, m.ctl(ctl.ExitOK, "space", "spares", "--add", "1"), "context-hub-demo-spare-2: created")
+	for _, c := range m.cloud.Changes()[before:] {
+		if strings.Contains(c, "instance") || strings.Contains(c, "space-") {
+			t.Errorf("making spares made the change %q", c)
+		}
+	}
+
+	// A spare without its key does not stop the hub, and is finished later.
+	path := filepath.Join(m.dir, "secrets.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secrets map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(data, &secrets); err != nil {
+		t.Fatal(err)
+	}
+	delete(secrets["storage"], "spare-2")
+	if data, err = json.Marshal(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, m.ctl(ctl.ExitFailed, "space", "spares", "--add", "1"), "--adopt")
+	delete(m.env, "CLOUDFLARE_API_TOKEN")
+	stop := m.start()
+	b := m.openPage(nil)
+	contains(t, b.api(200, "overview", "", nil), `"spares":1`)
+	stop()
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	contains(t, m.ctl(ctl.ExitOK, "space", "spares", "--add", "1", "--adopt"), "spare-2")
+	delete(m.env, "CLOUDFLARE_API_TOKEN")
+	contains(t, m.ctl(ctl.ExitOK, "check-store", "--space", "spare-1"), "a create-only write lands once")
+	stop = m.start()
+	defer func() { stop() }()
+
+	garden := map[string]any{"space": "garden", "description": "Beds and seeds"}
+	cloud := m.cloud.Snapshot()
+	contains(t, m.ctl(ctl.ExitOK, "space", "use", "--dry-run", "--name", "garden"), "plan for space use", "with 1 left", "dry run: nothing was changed")
+	contains(t, b.api(200, "plan", "space-use", garden), "add the space")
+	if m.cloud.Snapshot() != cloud {
+		t.Error("the plan changed the store")
+	}
+	b.api(200, "do", "space-use", garden)
+	b.api(422, "do", "space-use", garden)
+	b.api(422, "do", "space-use", map[string]any{"space": "../home"})
+	contains(t, b.api(200, "overview", "", nil), `"spares":1`, "Beds and seeds")
+
+	agent := m.enrol("--alias", "scribe", "--grant", "write:garden", "--grant", "none:garden:projects/tax/", "--grant", "read:home")
+	in, _ := m.call(agent.Token, "check_in", map[string]any{"space": "garden", "intent": "try the new space"})
+	_, body := m.call(agent.Token, "edit_page", map[string]any{"session": in["session"], "write_id": "write-0001", "path": "plan.md", "text": "sow in March"})
+	contains(t, body, "plan.md")
+	read := map[string]any{"space": "garden", "path": "plan.md"}
+
+	contains(t, b.api(200, "plan", "space-close", map[string]any{"space": "garden"}), "close the space", "1 credential")
+	b.api(200, "do", "space-close", map[string]any{"space": "garden"})
+	_, body = m.call(agent.Token, "read", read)
+	contains(t, body, "not found")
+	if out := m.ctl(ctl.ExitOK, "credentials"); strings.Contains(out, "garden") || !strings.Contains(out, "read:home") {
+		t.Errorf("the close took the wrong access away: %s", out)
+	}
+	contains(t, m.ctl(ctl.ExitOK, "spaces"), "garden  closed")
+	contains(t, b.api(200, "overview", "", nil), `"container":"context-hub-demo-spare-1","spare":true`)
+	contains(t, b.api(200, "do", "space-close", map[string]any{"space": "garden"}), `"steps":[]`)
+	m.ctl(ctl.ExitRefused, "grant", "--credential", "scribe", "--set", "read:garden")
+	m.ctl(ctl.ExitRefused, "space", "use", "--name", "garden")
+
+	stop()
+	stop = m.start()
+	contains(t, m.ctl(ctl.ExitOK, "space", "reopen", "--dry-run", "--name", "garden"), "plan for space reopen", "dry run: nothing was changed")
+	m.ctl(ctl.ExitOK, "space", "reopen", "--name", "garden")
+	_, body = m.call(agent.Token, "read", read)
+	contains(t, body, "not found") // reopened, and nobody is let back in
+	m.ctl(ctl.ExitOK, "grant", "--credential", "scribe", "--set", "read:garden")
+	_, body = m.call(agent.Token, "read", read)
+	contains(t, body, "sow in March")
+
+	m.ctl(ctl.ExitOK, "space", "close", "--name", "garden")
+	m.ctl(ctl.ExitOK, "space", "close", "--name", "work")
+	m.ctl(ctl.ExitRefused, "space", "close", "--name", "home")
+	contains(t, b.api(200, "overview", "", nil), `"container":"context-hub-demo-space-work"`)
+	contains(t, m.ctl(ctl.ExitOK, "verify-log"), "instance: ", "spare-1: ", "unbroken")
+}
+
+// The owner renames agents, moves them, changes their access and disconnects
+// an app. Each change applies to the next request and is on record.
+func TestOwnerChangesAnAgent(t *testing.T) {
+	m := newMachine(t)
+	m.buildHub()
+	m.ctl(ctl.ExitOK, m.init()...)
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	m.ctl(ctl.ExitOK, "provision")
+	m.stdin = "made-up-app-secret"
+	m.ctl(ctl.ExitOK, "sign-in", "--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242")
+	stop := m.start()
+	agent := m.enrol("--alias", "scribe", "--grant", "read:home", "--device", "test-laptop")
+	var chat enrolled
+	if err := json.Unmarshal([]byte(m.ctl(ctl.ExitOK, "enrol", "--json", "--alias", "chat", "--grant", "write:home", "--sign-in")), &chat); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	const appID = "0123456789abcdef"
+	m.cloud.Overwrite("context-hub-demo-instance", "oauth/bindings/"+appID+".json", fmt.Appendf(nil,
+		`{"id":%q,"credential":%q,"client_id":"acme-app","client_name":"Acme app","endpoint":"/mcp","issued":%q,"expires":%q,"access":[]}`,
+		appID, chat.Credential.ID, time.Now().UTC().Format(time.RFC3339), time.Now().Add(time.Hour).UTC().Format(time.RFC3339)))
+	stop = m.start()
+	defer func() { stop() }()
+
+	in, _ := m.call(agent.Token, "check_in", map[string]any{"space": "home", "intent": "try the hub"})
+	page := map[string]any{"session": in["session"], "write_id": "write-0001", "path": "plan.md", "text": "first text"}
+	_, body := m.call(agent.Token, "edit_page", page)
+	contains(t, body, "not found")
+	contains(t, m.ctl(ctl.ExitOK, "grant", "--dry-run", "--credential", "scribe", "--set", "write:home"), "write on the whole space home", "it has read there now")
+	m.ctl(ctl.ExitOK, "grant", "--credential", "scribe", "--set", "write:home")
+	first, body := m.call(agent.Token, "edit_page", page)
+	contains(t, body, "plan.md")
+
+	// The two join under one name, because their devices differ.
+	contains(t, m.ctl(ctl.ExitOK, "rename", "--dry-run", "--agent", "scribe", "--to", "chat"), "this joins it")
+	m.ctl(ctl.ExitRefused, "device", "--credential", "scribe", "--set", " laptop")
+	m.ctl(ctl.ExitUsage, "device", "--credential", "scribe")
+	m.ctl(ctl.ExitOK, "rename", "--agent", "scribe", "--to", "chat")
+	m.ctl(ctl.ExitRefused, "device", "--credential", agent.Credential.ID, "--remove")
+	m.ctl(ctl.ExitOK, "device", "--credential", agent.Credential.ID, "--set", "test-tower")
+	m.ctl(ctl.ExitOK, "rename", "--agent", "chat", "--to", "helper")
+	m.ctl(ctl.ExitRefused, "rename", "--agent", "chat", "--to", "other")
+	contains(t, m.ctl(ctl.ExitOK, "credentials"), "helper", "test-tower", "scribe chat", "write:home")
+
+	page["write_id"], page["base_fingerprint"], page["text"] = "write-0002", first["fingerprint"], "second text"
+	_, body = m.call(agent.Token, "edit_page", page)
+	if strings.Contains(body, "isError") {
+		t.Fatalf("a write after the rename: %s", body)
+	}
+	_, body = m.call(agent.Token, "read", map[string]any{"space": "home", "path": "plan.md"})
+	contains(t, body, `"created_by":"scribe"`, `"edited_by":"helper"`)
+	for _, hidden := range []string{"test-laptop", "test-tower", "example-client"} {
+		if strings.Contains(body, hidden) {
+			t.Errorf("an agent sees %q", hidden)
+		}
+	}
+
+	contains(t, m.ctl(ctl.ExitOK, "apps"), appID, "Acme app", "helper")
+	m.ctl(ctl.ExitRefused, "disconnect", "--dry-run", "--app", "fedcba9876543210")
+	cloud := m.cloud.Snapshot()
+	contains(t, m.ctl(ctl.ExitOK, "disconnect", "--dry-run", "--app", appID), "plan for disconnect", "Acme app, which acts as helper", "dry run: nothing was changed")
+	if m.cloud.Snapshot() != cloud {
+		t.Error("the dry run changed the store")
+	}
+	m.ctl(ctl.ExitOK, "disconnect", "--app", appID)
+	if out := m.ctl(ctl.ExitOK, "apps"); strings.Contains(out, appID) {
+		t.Errorf("a disconnected app is still listed: %s", out)
+	}
+	contains(t, m.ctl(ctl.ExitOK, "verify-log"), "instance: ", "home: ", "unbroken")
+}
+
 // The real hub starts with sign-in on and offers what hubctl enrols.
 func TestHubStartsWithSignIn(t *testing.T) {
 	m := newMachine(t)
@@ -531,7 +781,7 @@ func TestHubStartsWithSignIn(t *testing.T) {
 	m.stdin = "made-up-app-secret"
 	m.ctl(ctl.ExitOK, "sign-in", "--public-url", "https://hub.example.org", "--github-client-id", "gh-app", "--github-user-id", "4242")
 	m.start()
-	out := m.ctl(ctl.ExitOK, "enrol", "--alias", "scribe", "--tier", "writer", "--grant", "write:home", "--sign-in")
+	out := m.ctl(ctl.ExitOK, "enrol", "--alias", "scribe", "--grant", "write:home", "--sign-in")
 	contains(t, out, "no bearer token")
 	contains(t, m.ctl(ctl.ExitOK, "credentials"), "sign-in")
 	// A tunnel delivers a public request on loopback with the public host.
@@ -551,7 +801,7 @@ func TestHubStartsWithSignIn(t *testing.T) {
 		t.Cleanup(func() { _ = resp.Body.Close() })
 		return resp
 	}
-	agent := m.enrol("--alias", "headless", "--tier", "writer", "--grant", "write:home")
+	agent := m.enrol("--alias", "headless", "--grant", "write:home")
 	const hello = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}`
 	for host, want := range map[string]int{"hub.example.org": http.StatusOK, "evil.example.com": http.StatusForbidden} {
 		if resp := send("POST", "/mcp", host, agent.Token, hello); resp.StatusCode != want {
