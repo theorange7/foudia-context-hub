@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,7 +43,7 @@ type target struct {
 	setLock   func(*config.Lock)
 }
 
-func targets(c *config.Config) []target {
+func targets(c *config.Config, only []string) []target {
 	out := []target{{
 		what: "instance", container: c.Storage.InstanceContainer, ref: c.Storage.CredentialRef,
 		prefixes: []string{"audit/"}, setLock: func(l *config.Lock) { c.Storage.Lock = l },
@@ -54,16 +55,26 @@ func targets(c *config.Config) []target {
 			prefixes: []string{"audit/", "copies/"}, setLock: func(l *config.Lock) { s.Lock = l },
 		})
 	}
+	for i := range c.Spares {
+		s := &c.Spares[i]
+		out = append(out, target{
+			what: "spare " + s.Container, container: s.Container, ref: s.CredentialRef,
+			prefixes: []string{"audit/", "copies/"}, setLock: func(l *config.Lock) { s.Lock = l },
+		})
+	}
+	if len(only) > 0 {
+		out = slices.DeleteFunc(out, func(t target) bool { return !slices.Contains(only, t.ref) })
+	}
 	return out
 }
 
 // Plan says what Apply will do. It reaches no service.
-func Plan(c *config.Config) (*plan.Plan, error) {
+func Plan(c *config.Config, command string, only ...string) (*plan.Plan, error) {
 	if c.Storage.Adapter != "r2" {
 		return nil, ErrUnsupported
 	}
-	p := plan.New("provision")
-	for _, t := range targets(c) {
+	p := plan.New(command)
+	for _, t := range targets(c, only) {
 		p.Add("create the R2 bucket if it is missing", t.container, "for the "+t.what)
 		p.Add("lock against overwrite and delete, with no end date", t.container+": "+strings.Join(t.prefixes, ", "), "an account admin can remove the rule later")
 		p.Add("create an account API token for objects in this bucket only", tokenName(c, t), "skipped when secrets.json already holds "+t.ref+". The key goes to secrets.json")
@@ -80,6 +91,8 @@ type R2 struct {
 	Token string
 	// Adopt lets Apply use a bucket that exists already.
 	Adopt bool
+	// Only limits Apply to the container of one credential_ref. Empty is all.
+	Only []string
 	// Save stores the config and the secrets after each change, so an
 	// interrupted run loses no credential.
 	Save func(*config.Config, *config.Secrets) error
@@ -166,7 +179,7 @@ func (r *R2) Apply(ctx context.Context, c *config.Config, s *config.Secrets) err
 	// Look at everything first, so a refusal comes before any change.
 	exists := map[string]bool{}
 	needToken := false
-	for _, t := range targets(c) {
+	for _, t := range targets(c, r.Only) {
 		err := r.call(ctx, c, http.MethodGet, "r2/buckets/"+url.PathEscape(t.container), nil, nil)
 		var ae *apiError
 		switch {
@@ -198,7 +211,7 @@ func (r *R2) Apply(ctx context.Context, c *config.Config, s *config.Secrets) err
 		}
 	}
 
-	for _, t := range targets(c) {
+	for _, t := range targets(c, r.Only) {
 		if exists[t.container] {
 			r.Log("bucket %s: kept", t.container)
 		} else {
@@ -303,7 +316,7 @@ data "cloudflare_account_api_token_permission_groups_list" "item_write" {
   name       = %q
 }
 `, c.Instance, c.Storage.AccountID, url.PathEscape(itemWrite))
-	for _, t := range targets(c) {
+	for _, t := range targets(c, nil) {
 		id := strings.NewReplacer("-", "_", ".", "_").Replace(t.ref)
 		jurisdiction := ""
 		if c.Storage.Jurisdiction != "" {

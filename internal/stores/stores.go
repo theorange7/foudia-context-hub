@@ -20,6 +20,9 @@ type Set struct {
 	Spaces   map[string]storage.Store
 	// Locked holds a space's second, locked container where it has one.
 	Locked map[string]storage.Store
+	// Spares holds the containers that can become a space, by their name. A
+	// spare with no key yet is left out.
+	Spares map[string]storage.Store
 }
 
 // Verified lists the adapters whose conformance suite has passed against
@@ -28,7 +31,7 @@ var Verified = map[string]bool{"r2": true}
 
 // Open opens every container. Each uses its own credential.
 func Open(ctx context.Context, c *config.Config, s *config.Secrets) (*Set, error) {
-	set := &Set{Spaces: map[string]storage.Store{}, Locked: map[string]storage.Store{}}
+	set := &Set{Spaces: map[string]storage.Store{}, Locked: map[string]storage.Store{}, Spares: map[string]storage.Store{}}
 	var err error
 	if set.Instance, err = open(ctx, c.Storage, s, c.Storage.InstanceContainer, c.Storage.CredentialRef, c.Storage.Lock.Storage()); err != nil {
 		return nil, fmt.Errorf("instance container: %w", err)
@@ -43,6 +46,14 @@ func Open(ctx context.Context, c *config.Config, s *config.Secrets) (*Set, error
 		}
 		if set.Spaces[sp.Slug], err = open(ctx, c.Storage, s, sp.Container, sp.CredentialRef, lock); err != nil {
 			return nil, fmt.Errorf("space %s: %w", sp.Slug, err)
+		}
+	}
+	for _, sp := range c.Spares {
+		if _, keyed := s.Storage[sp.CredentialRef]; !keyed {
+			continue
+		}
+		if set.Spares[sp.Container], err = open(ctx, c.Storage, s, sp.Container, sp.CredentialRef, sp.Lock.Storage()); err != nil {
+			return nil, fmt.Errorf("spare %s: %w", sp.Container, err)
 		}
 	}
 	return set, nil

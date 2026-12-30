@@ -98,6 +98,14 @@ type Space struct {
 	Lock            *Lock  `json:"lock,omitempty"`
 }
 
+// Spare is an empty container that waits to become a space. The hub gives it
+// a name while it runs, and keeps the name in the instance container.
+type Spare struct {
+	Container     string `json:"container"`
+	CredentialRef string `json:"credential_ref"`
+	Lock          *Lock  `json:"lock,omitempty"`
+}
+
 // Auth says who may sign in through a browser, and for how long. Sign-in is
 // off until the GitHub app and the owner's account are both set.
 type Auth struct {
@@ -142,6 +150,7 @@ type Config struct {
 	ClientAddressHeader string  `json:"client_address_header,omitempty"`
 	Storage             Storage `json:"storage"`
 	Spaces              []Space `json:"spaces"`
+	Spares              []Spare `json:"spares,omitempty"`
 	Auth                Auth    `json:"auth"`
 	Sessions            struct {
 		IdleTimeout Duration `json:"idle_timeout"`
@@ -293,6 +302,10 @@ func (c *Config) Validate() error {
 			container(what, s.LockedContainer)
 		}
 		ref(what, s.CredentialRef)
+	}
+	for _, s := range c.Spares {
+		container("spare "+s.Container, s.Container)
+		ref("spare "+s.Container, s.CredentialRef)
 	}
 	return errors.Join(errs...)
 }
