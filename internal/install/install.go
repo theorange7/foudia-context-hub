@@ -134,6 +134,9 @@ func (t Target) startCommands() [][]string {
 		{"systemctl", "--user", "daemon-reload"},
 		{"systemctl", "--user", "enable", unit},
 		{"systemctl", "--user", "restart", unit},
+		// Without this, systemd stops the hub when its user logs out and
+		// does not start it at boot.
+		{"loginctl", "enable-linger"},
 	}
 }
 
