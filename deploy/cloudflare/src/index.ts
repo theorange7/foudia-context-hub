@@ -115,7 +115,6 @@ export class Hub extends DurableObject<Env> {
 			this.watching = this.watch(version);
 			this.ctx.waitUntil(this.watching);
 		}
-		this.current = true;
 		// The alarm stops the hub. This is only for when the alarm fails.
 		await container.setInactivityTimeout(SLEEP_AFTER + 15 * MINUTE);
 
@@ -123,18 +122,18 @@ export class Hub extends DurableObject<Env> {
 		while (Date.now() < deadline) {
 			if (!container.running) {
 				await this.watching;
-				this.current = false;
 				return 5;
 			}
 			if (await this.healthy()) {
 				this.wasReady = true;
+				// Only now may a request skip this wait.
+				this.current = true;
 				await this.ctx.storage.delete("failures");
 				return 0;
 			}
 			await scheduler.wait(200);
 		}
 		// It may be waiting for the last hub's lease to run out.
-		this.current = false;
 		return 5;
 	}
 
