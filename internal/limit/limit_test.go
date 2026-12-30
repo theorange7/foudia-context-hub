@@ -37,3 +37,28 @@ func TestAddress(t *testing.T) {
 		t.Error("two IPv4 addresses share a count")
 	}
 }
+
+func TestBucket(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	b := NewBucket(3, time.Minute, func() time.Time { return now })
+	take := func(key string, want int) {
+		t.Helper()
+		got := 0
+		for range 10 {
+			if b.Take(key) {
+				got++
+			}
+		}
+		if got != want {
+			t.Errorf("%s took %d, want %d", key, got, want)
+		}
+	}
+	take("a", 3)
+	take("b", 3)
+	now = now.Add(59 * time.Second)
+	take("a", 0)
+	now = now.Add(time.Second)
+	take("a", 1)
+	now = now.Add(time.Hour)
+	take("a", 3)
+}

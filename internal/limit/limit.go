@@ -52,3 +52,40 @@ func Address(address string) string {
 	}
 	return address
 }
+
+// Bucket allows each key a number of events at once, and one more for each
+// interval that passes. A key that used them up waits for one interval, not
+// for a whole window. It remembers every key, so it suits keys that are few,
+// such as credentials.
+type Bucket struct {
+	burst int
+	every time.Duration
+	now   func() time.Time
+
+	mu sync.Mutex
+	// full is when each key has its whole burst again.
+	full map[string]time.Time
+}
+
+// NewBucket returns a bucket.
+func NewBucket(burst int, every time.Duration, now func() time.Time) *Bucket {
+	return &Bucket{burst: burst, every: every, now: now, full: map[string]time.Time{}}
+}
+
+// Take counts an event. It reports false, and counts nothing, when the key
+// has none left.
+func (b *Bucket) Take(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	full := b.full[key]
+	if full.Before(now) {
+		full = now
+	}
+	full = full.Add(b.every)
+	if full.Sub(now) > time.Duration(b.burst)*b.every {
+		return false
+	}
+	b.full[key] = full
+	return true
+}
