@@ -5,6 +5,8 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/theorange7/foudia-context-hub/internal/identity"
@@ -44,7 +46,9 @@ button { font: inherit; padding: .6rem 1.2rem; margin-right: .5rem; }
 <input type="hidden" name="flow" value="{{.Flow}}">
 <input type="hidden" name="form" value="{{.Form}}">
 <fieldset><legend>The client will act as</legend>
-{{range .Choices}}<label><input type="radio" name="credential" value="{{.CredentialID}}" required> {{.Alias}} ({{.Tier}}, credential {{.CredentialID}})</label>
+{{range .Choices}}<label><input type="radio" name="credential" value="{{.CredentialID}}" required> {{.Alias}}{{if .Device}} on {{.Device}}{{end}} (credential {{.CredentialID}})</label>
+{{if .Others}}<p class="note">Already in use by {{.Others}}. Both apps would act as {{.Alias}}, with the same access.</p>{{end}}
+{{if .Again}}<p class="note">This app is already connected through it. Allowing it again adds a second connection.</p>{{end}}
 {{end}}</fieldset>
 <button name="action" value="allow">Allow</button>
 <button name="action" value="deny" formnovalidate>Refuse</button>
@@ -79,6 +83,13 @@ func (s *Server) refusePage(w http.ResponseWriter, status int, message string) {
 	s.page(w, status, "refused", map[string]any{"Title": "The sign-in stopped", "Message": message})
 }
 
+// choice is one credential on offer, with the apps that use it already.
+type choice struct {
+	identity.Caller
+	Others string
+	Again  bool
+}
+
 func (s *Server) choicePage(w http.ResponseWriter, f *flow) {
 	u, err := url.Parse(f.redirect)
 	if err != nil {
@@ -93,9 +104,22 @@ func (s *Server) choicePage(w http.ResponseWriter, f *flow) {
 		source = "nobody. The client registered itself"
 	}
 	curator := f.endpoint == s.opts.CuratorPath
-	choices := s.opts.Credentials.SignInChoices(curator)
-	if choices == nil {
-		choices = []identity.Caller{}
+	apps := s.Apps()
+	var choices []choice
+	for _, c := range s.opts.Credentials.SignInChoices(curator) {
+		one := choice{Caller: c}
+		var others []string
+		for _, a := range apps {
+			switch {
+			case a.Credential != c.CredentialID:
+			case a.Client == f.clientID:
+				one.Again = true
+			case !slices.Contains(others, a.Name):
+				others = append(others, a.Name)
+			}
+		}
+		one.Others = strings.Join(others, ", ")
+		choices = append(choices, one)
 	}
 	s.page(w, http.StatusOK, "choose", map[string]any{
 		"Title": "Let this client use the hub?", "Client": f.client, "Source": source, "Host": u.Host,

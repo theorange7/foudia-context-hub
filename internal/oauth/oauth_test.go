@@ -2,10 +2,12 @@ package oauth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -94,10 +96,10 @@ func newFixture(t *testing.T, change ...func(*Options)) *fixture {
 	f := &fixture{t: t, now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), userID: ownerID, store: &brittle{Store: memory.New("instance")}}
 	f.registry = identity.NewRegistry(f.store, f.clock)
 	var err error
-	if f.scribe, _, err = f.registry.Enrol(ctx, identity.EnrolRequest{Alias: "scribe", Tier: identity.Writer, SignIn: true, Device: "secret-laptop", Vendor: "acme-labs"}); err != nil {
+	if f.scribe, _, err = f.registry.Enrol(ctx, identity.EnrolRequest{Alias: "scribe", SignIn: true, Device: "test-laptop", Vendor: "acme-labs"}); err != nil {
 		t.Fatal(err)
 	}
-	if f.keeper, _, err = f.registry.Enrol(ctx, identity.EnrolRequest{Alias: "keeper", Tier: identity.Curator, SignIn: true}); err != nil {
+	if f.keeper, _, err = f.registry.Enrol(ctx, identity.EnrolRequest{Alias: "keeper", Curator: true, SignIn: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -305,12 +307,12 @@ func (f *fixture) works(token string) error {
 func TestSignInAndRefresh(t *testing.T) {
 	f := newFixture(t)
 	_, page := f.start(nil)
-	for _, want := range []string{"Acme app", "app.example.com", "scribe"} {
+	for _, want := range []string{"Acme app", "app.example.com", "scribe on test-laptop"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the picker does not show %q", want)
 		}
 	}
-	for _, leak := range []string{"keeper", "secret-laptop", "acme-labs"} {
+	for _, leak := range []string{"keeper", "acme-labs", "Already", "already"} {
 		if strings.Contains(page, leak) {
 			t.Errorf("the picker shows %q", leak)
 		}
@@ -590,6 +592,322 @@ func TestRefreshReuse(t *testing.T) {
 	}
 	if f.kinds() != "signin refresh_reused" {
 		t.Errorf("events = %q", f.kinds())
+	}
+}
+
+// restart puts a new server over the same store behind the hub's address.
+func (f *fixture) restart() {
+	f.t.Helper()
+	srv, err := New(context.Background(), f.srv.opts)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	srv.Mount(mux)
+	f.srv, f.hub.Config.Handler = srv, mux
+}
+
+// rotate refreshes n times in a row and returns the last answer.
+func (f *fixture) rotate(token string, n int) answer {
+	f.t.Helper()
+	var a answer
+	for i := range n {
+		if a = f.token(refresh(token)); a.status != http.StatusOK {
+			f.t.Fatalf("refresh %d: %+v", i+1, a)
+		}
+		token = a.RefreshToken
+	}
+	return a
+}
+
+// stored returns the record of a refresh token's sign-in.
+func (f *fixture) stored(token string) []byte {
+	f.t.Helper()
+	id, _ := splitToken(refreshKind, token)
+	obj, err := f.store.Read(context.Background(), bindingPrefix+id+".json")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return obj.Data
+}
+
+// ends checks that a used token ends the sign-in that access belongs to.
+func (f *fixture) ends(used, access string) {
+	f.t.Helper()
+	before := f.kinds()
+	if err := f.works(access); err != nil {
+		f.t.Fatalf("the sign-in was over already: %v", err)
+	}
+	if g := f.token(refresh(used)); g.Error != "invalid_grant" || g.AccessToken != "" {
+		f.t.Errorf("a used token: %+v", g)
+	}
+	if err := f.works(access); !errors.Is(err, identity.ErrRevoked) {
+		f.t.Errorf("the sign-in outlived the reuse: %v", err)
+	}
+	if got := strings.TrimSpace(strings.TrimPrefix(f.kinds(), before)); got != "refresh_reused" {
+		f.t.Errorf("new events = %q", got)
+	}
+}
+
+// signed adds the mark a hub with this key would add.
+func signed(key, body string) string {
+	m := hmac.New(sha256.New, []byte(key))
+	m.Write([]byte(body))
+	return body + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+func TestReuseAfterManyRefreshes(t *testing.T) {
+	const many = 130
+	t.Run("the first token", func(t *testing.T) {
+		f := newFixture(t)
+		a := f.signIn()
+		last := f.rotate(a.RefreshToken, many)
+		f.pass(retryWindow)
+		f.ends(a.RefreshToken, last.AccessToken)
+	})
+	t.Run("a token from the middle", func(t *testing.T) {
+		f := newFixture(t)
+		mid := f.rotate(f.signIn().RefreshToken, 10)
+		last := f.rotate(mid.RefreshToken, many)
+		f.pass(retryWindow)
+		f.ends(mid.RefreshToken, last.AccessToken)
+	})
+	t.Run("once an hour, with restarts", func(t *testing.T) {
+		f := newFixture(t)
+		a := f.signIn()
+		last := a
+		for i := range many {
+			f.pass(time.Hour)
+			last = f.rotate(last.RefreshToken, 1)
+			if i%50 == 0 {
+				f.restart()
+			}
+		}
+		if got := f.kinds(); got != "signin" {
+			t.Fatalf("a client that refreshes once an hour: %q", got)
+		}
+		f.restart()
+		f.ends(a.RefreshToken, last.AccessToken)
+	})
+}
+
+// The rest of the request may be wrong. A used token still ends the sign-in,
+// and the sender hears what it would have heard about the rest.
+func TestReuseWithAWrongRequest(t *testing.T) {
+	for name, c := range map[string]struct{ field, value, want string }{
+		"another client":        {"client_id", "stranger", "invalid_grant"},
+		"no client":             {"client_id", "", "invalid_client"},
+		"the curator's address": {"resource", "/curator/mcp", "invalid_target"},
+		"another site":          {"resource", "https://other.example.com/mcp", "invalid_target"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			wrong := func(token string) url.Values {
+				v, value := refresh(token), c.value
+				if strings.HasPrefix(value, "/") {
+					value = f.hub.URL + value
+				}
+				v.Set(c.field, value)
+				return v
+			}
+			refused := func(what, token string) {
+				t.Helper()
+				if g := f.token(wrong(token)); g.Error != c.want || g.AccessToken != "" || g.RefreshToken != "" {
+					t.Errorf("%s: %+v, want %s", what, g, c.want)
+				}
+			}
+			a := f.signIn()
+			id, _ := splitToken(refreshKind, a.RefreshToken)
+			refused("the current token", a.RefreshToken)
+			b := f.rotate(a.RefreshToken, 1)
+			refused("a token used just now", a.RefreshToken)
+			if again := f.token(refresh(a.RefreshToken)); again.tokens != b.tokens {
+				t.Errorf("the client's own retry: %+v, want %+v", again, b)
+			}
+			f.pass(retryWindow)
+			refused("a made-up token", refreshKind+"_"+id+"_"+random()+"."+random())
+			refused("the current token, later", b.RefreshToken)
+			if err := f.works(b.AccessToken); err != nil || f.kinds() != "signin" {
+				t.Fatalf("before the used token: %v, events %q", err, f.kinds())
+			}
+			refused("a used token", a.RefreshToken)
+			if err := f.works(b.AccessToken); !errors.Is(err, identity.ErrRevoked) {
+				t.Errorf("the sign-in outlived the reuse: %v", err)
+			}
+			if got := f.kinds(); got != "signin refresh_reused" {
+				t.Errorf("events = %q", got)
+			}
+		})
+	}
+}
+
+func TestStoredSignInStaysSmall(t *testing.T) {
+	f := newFixture(t)
+	a := f.rotate(f.signIn().RefreshToken, maxAccess+1)
+	before := len(f.stored(a.RefreshToken))
+	a = f.rotate(a.RefreshToken, 200)
+	if after := len(f.stored(a.RefreshToken)); after != before {
+		t.Errorf("200 refreshes took the record from %d to %d bytes", before, after)
+	}
+}
+
+func TestMadeUpTokenDoesNotEndASignIn(t *testing.T) {
+	f := newFixture(t)
+	first, other := f.signIn(), f.signIn()
+	last := f.rotate(first.RefreshToken, 3)
+	f.pass(retryWindow)
+	id, _ := splitToken(refreshKind, first.RefreshToken)
+	otherID, _ := splitToken(refreshKind, other.RefreshToken)
+	name := refreshKind + "_" + id + "_"
+	for what, token := range map[string]string{
+		"nothing":            name,
+		"a dot":              name + ".",
+		"a guess":            name + random(),
+		"a guess with a dot": name + random() + "." + random(),
+		"an empty key":       signed("", name+random()),
+		"one byte more":      first.RefreshToken + "A",
+		"one byte less":      first.RefreshToken[:len(first.RefreshToken)-1],
+		"another sign-in's":  strings.Replace(other.RefreshToken, otherID, id, 1),
+		"an access token's":  strings.Replace(first.AccessToken, accessKind, refreshKind, 1),
+	} {
+		if g := f.token(refresh(token)); g.Error != "invalid_grant" {
+			t.Errorf("%s: %+v", what, g)
+		}
+		if err := f.works(last.AccessToken); err != nil {
+			t.Fatalf("%s ended the sign-in: %v", what, err)
+		}
+	}
+	if got := f.kinds(); got != "signin signin" {
+		t.Errorf("events = %q", got)
+	}
+
+	// Somebody who can read the store can pass a token off as a used one,
+	// and still gets no tokens for it.
+	var rec struct{ Key string }
+	if err := json.Unmarshal(f.stored(first.RefreshToken), &rec); err != nil || rec.Key == "" {
+		t.Fatalf("key = %q, %v", rec.Key, err)
+	}
+	f.ends(signed(rec.Key, name+random()), last.AccessToken)
+}
+
+// An earlier hub stored a list of used tokens and no key.
+func TestSignInFromAnEarlierHub(t *testing.T) {
+	const id = "0123456789abcdef"
+	old := func(i int) string { return fmt.Sprintf("%s_%s_made-up-%d", refreshKind, id, i) }
+	access := accessKind + "_" + id + "_made-up"
+	setup := func(t *testing.T) *fixture {
+		f := newFixture(t)
+		var spent []string
+		for i := range 50 {
+			spent = append(spent, hash(old(i)))
+		}
+		list, _ := json.Marshal(spent)
+		rec := fmt.Sprintf(`{"id":%q,"credential":%q,"client_id":"acme-app","client_name":"Acme app","endpoint":"/mcp",`+
+			`"issued":"2026-01-01T00:00:00Z","expires":"2026-01-31T00:00:00Z","refresh":%q,"spent":%s,`+
+			`"access":[{"hash":%q,"expires":"2026-01-02T04:00:00Z"}]}`, id, f.scribe.ID, hash(old(50)), list, hash(access))
+		if _, err := f.store.Write(context.Background(), bindingPrefix+id+".json", []byte(rec), storage.Always()); err != nil {
+			t.Fatal(err)
+		}
+		f.restart()
+		return f
+	}
+	for name, used := range map[string]int{"the oldest it listed": 0, "the newest it listed": 49, "the last it issued": 50} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			last := f.rotate(old(50), 130)
+			f.pass(retryWindow)
+			f.restart()
+			f.ends(old(used), last.AccessToken)
+		})
+	}
+	t.Run("the first issued here", func(t *testing.T) {
+		f := setup(t)
+		first := f.rotate(old(50), 1)
+		last := f.rotate(first.RefreshToken, 130)
+		f.pass(retryWindow)
+		f.ends(first.RefreshToken, last.AccessToken)
+	})
+	t.Run("before any refresh here", func(t *testing.T) {
+		f := setup(t)
+		for _, token := range []string{old(99), signed("", old(99))} {
+			if g := f.token(refresh(token)); g.Error != "invalid_grant" {
+				t.Errorf("a made-up token: %+v", g)
+			}
+		}
+		f.ends(old(0), access)
+	})
+}
+
+// The owner sees which apps are connected, is warned before two share one
+// credential, and can end one without touching the other.
+func TestAppsShareAndDisconnect(t *testing.T) {
+	other := map[string]string{"client_id": "other-app", "redirect_uri": app + "/other"}
+	f := newFixture(t, func(o *Options) {
+		o.Clients = append(o.Clients, Client{ID: "other-app", Name: "Other <b>app", RedirectURIs: []string{app + "/other"}})
+	})
+	ctx := context.Background()
+	first := f.signIn()
+	f.pass(time.Minute)
+	if _, page := f.start(nil); !strings.Contains(page, "This app is already connected") || strings.Contains(page, "Already in use") {
+		t.Errorf("the same app again: %s", page)
+	}
+	_, page := f.start(other)
+	if !strings.Contains(page, "Already in use by Acme app") || strings.Contains(page, "This app is already connected") {
+		t.Errorf("another app: %s", page)
+	}
+	second := f.token(redeem(f.code(other, f.scribe.ID), other))
+	if second.status != http.StatusOK {
+		t.Fatalf("the second app: %+v", second)
+	}
+	if _, page := f.start(nil); !strings.Contains(page, "Already in use by Other &lt;b&gt;app") {
+		t.Errorf("the name of the other app is not shown as text: %s", page)
+	}
+	f.pass(time.Minute)
+	if second = f.token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {second.RefreshToken}, "client_id": {"other-app"}}); second.status != http.StatusOK {
+		t.Fatalf("refresh: %+v", second)
+	}
+	apps := f.srv.Apps()
+	if len(apps) != 2 || apps[0].Name != "Acme app" || apps[0].Credential != f.scribe.ID || !apps[1].Refreshed.Equal(apps[1].Since.Add(time.Minute)) {
+		t.Fatalf("apps = %+v", apps)
+	}
+
+	// With the store down the end holds in memory, and stays listed so that
+	// it can be asked for again.
+	f.store.set(true)
+	if err := f.srv.Disconnect(ctx, apps[0].ID); err == nil {
+		t.Error("a disconnect that was not saved reports no error")
+	}
+	if err := f.works(first.AccessToken); !errors.Is(err, identity.ErrRevoked) {
+		t.Errorf("the app after a disconnect: %v", err)
+	}
+	f.store.set(false)
+	if got := f.srv.Apps(); len(got) != 2 {
+		t.Errorf("an unsaved end is not listed: %+v", got)
+	}
+	if err := f.srv.Disconnect(ctx, apps[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.srv.Disconnect(ctx, apps[0].ID); !errors.Is(err, ErrNoApp) {
+		t.Errorf("a second disconnect: %v", err)
+	}
+	if g := f.token(refresh(first.RefreshToken)); g.Error != "invalid_grant" {
+		t.Errorf("refresh after a disconnect: %+v", g)
+	}
+	if err := f.works(second.AccessToken); err != nil {
+		t.Errorf("the other app stopped working: %v", err)
+	}
+	again, err := New(ctx, f.srv.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := again.Apps(); len(got) != 1 || got[0].Client != "other-app" {
+		t.Errorf("after a restart, apps = %+v", got)
+	}
+	if err := f.registry.Revoke(ctx, f.scribe.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.srv.Apps(); len(got) != 0 {
+		t.Errorf("a revoked credential still lists apps: %+v", got)
 	}
 }
 

@@ -1,8 +1,11 @@
 package oauth
 
 import (
+	"cmp"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -23,8 +26,6 @@ const (
 	accessKind  = "hubat"
 	refreshKind = "hubrt"
 
-	// maxSpent is how many used refresh tokens a binding remembers.
-	maxSpent = 50
 	// maxAccess is how many access tokens a binding remembers.
 	maxAccess = 100
 	// retryWindow is how long a repeated refresh gets the same answer. A
@@ -36,7 +37,9 @@ const (
 )
 
 // binding is one client bound to one credential at one endpoint by one
-// sign-in. It holds only hashes of its tokens.
+// sign-in. It holds only hashes of its tokens, and a key that tells which
+// refresh tokens it issued. The key makes no token that works, because the
+// current one has to match its hash.
 type binding struct {
 	ID         string `json:"id"`
 	Credential string `json:"credential"`
@@ -45,12 +48,23 @@ type binding struct {
 	// Endpoint is the path the tokens work at, and nowhere else.
 	Endpoint string    `json:"endpoint"`
 	Issued   time.Time `json:"issued"`
+	// Refreshed is when it last got a token.
+	Refreshed time.Time `json:"refreshed,omitzero"`
 	// Expires is when the last token stops working.
-	Expires time.Time     `json:"expires"`
-	Ended   string        `json:"ended,omitempty"`
-	Refresh string        `json:"refresh,omitempty"`
-	Spent   []string      `json:"spent,omitempty"`
-	Access  []accessToken `json:"access"`
+	Expires time.Time `json:"expires"`
+	Ended   string    `json:"ended,omitempty"`
+	Refresh string    `json:"refresh,omitempty"`
+	// Key marks the refresh tokens. A binding from an earlier hub has none
+	// until its next refresh.
+	Key string `json:"key,omitempty"`
+	// Spent lists used refresh tokens from before the binding had a key. It
+	// does not grow after that.
+	Spent  []string      `json:"spent,omitempty"`
+	Access []accessToken `json:"access"`
+
+	// unsaved means the end is in memory only, because the store failed. The
+	// binding stays listed, so the owner can end it again.
+	unsaved bool
 }
 
 type accessToken struct {
@@ -100,6 +114,24 @@ func same(a, b string) bool {
 	return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+// mark returns what follows the last dot of a refresh token.
+func (b *binding) mark(body string) string {
+	m := hmac.New(sha256.New, []byte(b.Key))
+	m.Write([]byte(body))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+// issued reports whether b ever issued a refresh token. The mark answers for
+// any number of them, so a thief cannot refresh until an old one is forgotten,
+// and a stranger cannot make one up.
+func (b *binding) issued(token string) bool {
+	if i := strings.LastIndexByte(token, '.'); b.Key != "" && i >= 0 && same(b.mark(token[:i]), token[i+1:]) {
+		return true
+	}
+	h := hash(token)
+	return same(b.Refresh, h) || slices.ContainsFunc(b.Spent, func(spent string) bool { return same(spent, h) })
+}
+
 // issue adds an access token to b, and a refresh token where the endpoint
 // has one.
 func (s *Server) issue(b *binding, curator bool) tokens {
@@ -114,13 +146,17 @@ func (s *Server) issue(b *binding, curator bool) tokens {
 	}
 	out := tokens{AccessToken: accessKind + "_" + b.ID + "_" + random(), TokenType: "Bearer", ExpiresIn: int64(ttl / time.Second)}
 	b.Access = append(b.Access, accessToken{Hash: hash(out.AccessToken), Expires: now.Add(ttl)})
-	b.Expires = now.Add(ttl)
+	b.Expires, b.Refreshed = now.Add(ttl), now
 	if !curator {
-		out.RefreshToken = refreshKind + "_" + b.ID + "_" + random()
-		if b.Refresh != "" {
-			b.Spent = append(b.Spent, b.Refresh)
-			b.Spent = b.Spent[max(0, len(b.Spent)-maxSpent):]
+		if b.Key == "" {
+			if b.Refresh != "" {
+				// An earlier hub issued it, without a mark.
+				b.Spent = append(b.Spent, b.Refresh)
+			}
+			b.Key = random()
 		}
+		body := refreshKind + "_" + b.ID + "_" + random()
+		out.RefreshToken = body + "." + b.mark(body)
 		b.Refresh = hash(out.RefreshToken)
 		b.Expires = now.Add(s.opts.RefreshTTL)
 	}
@@ -156,8 +192,10 @@ func (s *Server) binding(id string) (*binding, bool) {
 func (s *Server) end(ctx context.Context, b *binding, why string) error {
 	ended := b.clone()
 	ended.Ended, ended.Expires = why, s.opts.Now().UTC()
+	pending := ended.clone()
+	pending.unsaved = true
 	s.mu.Lock()
-	s.bindings[b.ID] = ended
+	s.bindings[b.ID] = pending
 	s.mu.Unlock()
 	return s.save(ctx, ended)
 }
@@ -204,6 +242,66 @@ func (s *Server) Authenticate(token, endpoint string) (identity.Caller, error) {
 func (s *Server) whose(b *binding) identity.Caller {
 	c, _ := s.opts.Credentials.SignInCaller(b.Credential)
 	return c
+}
+
+// App is a client that is connected through a sign-in, as the owner sees it.
+type App struct {
+	ID         string `json:"id"`
+	Credential string `json:"credential"`
+	Client     string `json:"client_id"`
+	Name       string `json:"name"`
+	// Since is when the owner allowed it, and Refreshed when it last fetched
+	// a token.
+	Since     time.Time `json:"since"`
+	Refreshed time.Time `json:"refreshed"`
+	Expires   time.Time `json:"expires"`
+}
+
+// Apps lists the sign-ins that still work, and any whose end is not saved,
+// oldest first.
+func (s *Server) Apps() []App {
+	now := s.opts.Now()
+	s.mu.RLock()
+	live := make([]*binding, 0, len(s.bindings))
+	for _, b := range s.bindings {
+		if b.unsaved || b.Ended == "" && now.Before(b.Expires) {
+			live = append(live, b)
+		}
+	}
+	s.mu.RUnlock()
+	out := []App{}
+	for _, b := range live {
+		if _, err := s.opts.Credentials.SignInCaller(b.Credential); err != nil {
+			continue
+		}
+		a := App{ID: b.ID, Credential: b.Credential, Client: b.Client, Name: b.ClientName, Since: b.Issued, Refreshed: b.Issued, Expires: b.Expires}
+		if b.Refreshed.After(a.Refreshed) {
+			a.Refreshed = b.Refreshed
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b App) int { return cmp.Or(a.Since.Compare(b.Since), strings.Compare(a.ID, b.ID)) })
+	return out
+}
+
+// ErrNoApp means no sign-in has the ID.
+var ErrNoApp = errors.New("oauth: no app is connected under that ID")
+
+// Disconnect ends one app's sign-in. Its credential keeps working for every
+// other app. It takes effect at once, even when the store fails.
+func (s *Server) Disconnect(ctx context.Context, id string) error {
+	s.change.Lock()
+	defer s.change.Unlock()
+	b, ok := s.binding(id)
+	switch {
+	case !ok || b.Ended != "" && !b.unsaved:
+		return ErrNoApp
+	case b.unsaved:
+		again := b.clone()
+		again.unsaved = false
+		return s.save(ctx, again)
+	}
+	return s.end(ctx, b, "disconnected by the owner")
 }
 
 // load reads the bindings and clients an earlier hub stored, and deletes

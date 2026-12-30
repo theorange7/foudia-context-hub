@@ -54,6 +54,7 @@ type Event struct {
 	// Kind is signin, signin_rejected, client_registered or refresh_reused.
 	Kind       string
 	Credential string
+	Device     string
 	Alias      string
 	Curator    bool
 	// Client is the client's ID, and Detail says what happened. Neither
@@ -563,20 +564,24 @@ func (f fault) Error() string { return f.code + ": " + f.about }
 
 func invalidGrant(about string) error { return fault{http.StatusBadRequest, "invalid_grant", about} }
 
+var errNoClient = fault{http.StatusBadRequest, "invalid_client", "client_id is required"}
+
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var out tokens
 	err := r.ParseForm()
 	if err != nil {
 		err = fault{http.StatusBadRequest, "invalid_request", "the form does not parse"}
-	} else if r.PostForm.Get("client_id") == "" {
-		err = fault{http.StatusBadRequest, "invalid_client", "client_id is required"}
 	} else {
-		switch r.PostForm.Get("grant_type") {
-		case "authorization_code":
-			out, err = s.redeem(r)
-		case "refresh_token":
+		grant := r.PostForm.Get("grant_type")
+		switch {
+		case grant == "refresh_token":
+			// It looks at the token before it asks for the client.
 			out, err = s.refresh(r)
+		case r.PostForm.Get("client_id") == "":
+			err = errNoClient
+		case grant == "authorization_code":
+			out, err = s.redeem(r)
 		default:
 			err = fault{http.StatusBadRequest, "unsupported_grant_type", "use authorization_code or refresh_token"}
 		}
@@ -662,7 +667,7 @@ func (s *Server) redeem(r *http.Request) (tokens, error) {
 	curator := f.endpoint == s.opts.CuratorPath
 	out := s.issue(b, curator)
 	if err := s.opts.Record(ctx, Event{
-		Kind: "signin", Credential: caller.CredentialID, Alias: caller.Alias, Curator: curator,
+		Kind: "signin", Credential: caller.CredentialID, Alias: caller.Alias, Device: caller.Device, Curator: curator,
 		Client: f.clientID, Detail: f.client.Name, Address: s.opts.Address(r),
 	}); err != nil {
 		return tokens{}, err
@@ -677,19 +682,32 @@ func (s *Server) redeem(r *http.Request) (tokens, error) {
 }
 
 // refresh swaps a refresh token for a new pair. Each works once, and a used
-// one that comes back late ends the whole sign-in.
+// one that comes back late ends the whole sign-in, whatever else is wrong
+// with the request.
 func (s *Server) refresh(r *http.Request) (tokens, error) {
 	ctx := context.WithoutCancel(r.Context())
 	token, client := r.PostForm.Get("refresh_token"), r.PostForm.Get("client_id")
 	id, ok := splitToken(refreshKind, token)
-	if !ok {
-		return tokens{}, invalidGrant("the refresh token is unknown")
-	}
 	s.change.Lock()
 	defer s.change.Unlock()
 	now, h := s.opts.Now(), hash(token)
-	b, ok := s.binding(id)
+	b, known := s.binding(id)
+	ok = ok && known
+	s.mu.RLock()
+	again, recent := s.retries[h]
+	s.mu.RUnlock()
+	recent = recent && now.Before(again.until)
+	reused := ok && !recent && s.reused(b, token)
+	if reused {
+		if err := s.endReused(ctx, r, b, "a used refresh token came back"); err != nil {
+			return tokens{}, err
+		}
+	}
+	// b is still the sign-in as it was, so a request that is wrong in another
+	// way gets the same answer whether or not its token was a used one.
 	switch {
+	case client == "":
+		return tokens{}, errNoClient
 	case !ok || b.Client != client:
 		return tokens{}, invalidGrant("the refresh token is unknown")
 	case b.Ended != "" || !now.Before(b.Expires):
@@ -700,20 +718,13 @@ func (s *Server) refresh(r *http.Request) (tokens, error) {
 	if _, err := s.opts.Credentials.SignInCaller(b.Credential); err != nil {
 		return tokens{}, invalidGrant("the credential no longer works")
 	}
-	if !same(b.Refresh, h) {
-		s.mu.RLock()
-		again, recent := s.retries[h]
-		s.mu.RUnlock()
-		if recent && now.Before(again.until) && again.client == client {
-			return again.reply, nil
-		}
-		if !slices.ContainsFunc(b.Spent, func(spent string) bool { return same(spent, h) }) {
-			return tokens{}, invalidGrant("the refresh token is unknown")
-		}
-		if err := s.endReused(ctx, r, b, "a used refresh token came back"); err != nil {
-			return tokens{}, err
-		}
+	switch {
+	case reused:
 		return tokens{}, invalidGrant("the refresh token was used already, so the sign-in has ended")
+	case recent && again.client == client:
+		return again.reply, nil
+	case !same(b.Refresh, h):
+		return tokens{}, invalidGrant("the refresh token is unknown")
 	}
 	next := b.clone()
 	out := s.issue(next, false)
@@ -727,14 +738,21 @@ func (s *Server) refresh(r *http.Request) (tokens, error) {
 	return out, nil
 }
 
-func (s *Server) endReused(ctx context.Context, r *http.Request, b *binding, why string) error {
-	alias := ""
-	if c, err := s.opts.Credentials.SignInCaller(b.Credential); err == nil {
-		alias = c.Alias
+// reused reports whether token is an earlier refresh token of a sign-in that
+// still works. The caller rules out a retry.
+func (s *Server) reused(b *binding, token string) bool {
+	if b.Ended != "" || !s.opts.Now().Before(b.Expires) || same(b.Refresh, hash(token)) || !b.issued(token) {
+		return false
 	}
+	_, err := s.opts.Credentials.SignInCaller(b.Credential)
+	return err == nil
+}
+
+func (s *Server) endReused(ctx context.Context, r *http.Request, b *binding, why string) error {
+	who := s.whose(b)
 	return errors.Join(
 		s.end(ctx, b, why),
-		s.opts.Record(ctx, Event{Kind: "refresh_reused", Credential: b.Credential, Alias: alias, Client: b.Client, Detail: why, Address: s.opts.Address(r)}),
+		s.opts.Record(ctx, Event{Kind: "refresh_reused", Credential: b.Credential, Alias: who.Alias, Device: who.Device, Client: b.Client, Detail: why, Address: s.opts.Address(r)}),
 	)
 }
 
