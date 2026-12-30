@@ -3,13 +3,13 @@
 package audit
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,17 +25,26 @@ type Record struct {
 	Time       time.Time `json:"time"`
 	Credential string    `json:"credential,omitempty"`
 	Alias      string    `json:"alias,omitempty"`
-	Session    string    `json:"session,omitempty"`
-	Tool       string    `json:"tool,omitempty"`
-	Event      string    `json:"event,omitempty"`
-	Path       string    `json:"path,omitempty"`
-	// Detail says what an instance event changed, such as a grant.
+	// Device and App say where a call came from: the owner's label for the
+	// computer, and what the program calls itself. No agent sees them.
+	Device  string `json:"device,omitempty"`
+	App     string `json:"app,omitempty"`
+	Session string `json:"session,omitempty"`
+	Tool    string `json:"tool,omitempty"`
+	Event   string `json:"event,omitempty"`
+	Path    string `json:"path,omitempty"`
+	// Detail says what an instance event changed, such as a grant. On a
+	// supersede record it is the path of the newer entry.
 	Detail  string `json:"detail,omitempty"`
 	BaseFP  string `json:"base_fingerprint,omitempty"`
 	NewFP   string `json:"new_fingerprint,omitempty"`
 	Outcome string `json:"outcome"`
-	// LastWrite is the sequence number of the newest write or remove record
-	// before this one, so a start-up can find it without walking the chain.
+	// Commit is what the notebook needs to finish the write this record
+	// commits, should the hub stop part way.
+	Commit json.RawMessage `json:"commit,omitempty"`
+	// LastWrite is the sequence number of the newest write, remove or
+	// supersede record before this one, so a start-up can find it without
+	// walking the chain.
 	LastWrite uint64 `json:"last_write,omitempty"`
 	// Prev is the fingerprint of the record before this one. The first
 	// record has an empty Prev.
@@ -50,6 +59,16 @@ func Fingerprint(stored []byte) string {
 
 func key(seq uint64) string { return fmt.Sprintf("%s%016d.json", Prefix, seq) }
 
+// callLimit bounds each call to the store that is made under a chain's lock,
+// so a store that hangs does not hold the lock for ever. A record is under a
+// few kilobytes, and a store that works answers in far less.
+const callLimit = 10 * time.Second
+
+// maxTried is how many abandoned records a chain remembers. A store that
+// refuses writes for a long time makes more, and by then the oldest can no
+// longer land.
+const maxTried = 1024
+
 // Chain appends records to one container. It is safe for concurrent use and
 // assumes it is the only writer, which the hub's lease guarantees.
 type Chain struct {
@@ -59,12 +78,19 @@ type Chain struct {
 	next      uint64
 	prev      string
 	lastWrite uint64
-	// pending is a record whose append failed without an answer that says
-	// whether it landed. It is settled before the next append.
-	pending []byte
+	// tried has the fingerprint of every record sent for the sequence
+	// number next that is not known to have landed. The store can finish
+	// such a write after a read said that the key is free, so each one is
+	// remembered until a record has the key. Then the others never land,
+	// because a record is written create-only.
+	tried []string
 }
 
-func changesFile(r Record) bool { return r.Event == "write" || r.Event == "remove" }
+// changesFile reports whether a change to a file or its stamp follows the
+// record.
+func changesFile(r Record) bool {
+	return r.Event == "write" || r.Event == "remove" || r.Event == "supersede"
+}
 
 // Open reads the tail of the chain in store.
 func Open(ctx context.Context, store storage.Store) (*Chain, error) {
@@ -106,23 +132,25 @@ func (c *Chain) advance(r Record, stored []byte) {
 	if changesFile(r) {
 		c.lastWrite = r.Seq
 	}
-	c.pending = nil
+	c.tried = nil
 }
 
-// settle finds out whether the pending record landed. The caller holds the
-// lock.
+// settle moves past a record whose append failed, if it landed after all.
+// Only the exact bytes that this chain sent count as its own. The caller
+// holds the lock.
 func (c *Chain) settle(ctx context.Context) error {
-	if c.pending == nil {
+	if len(c.tried) == 0 {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
 	obj, err := c.store.Read(ctx, key(c.next))
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
-		c.pending = nil
 		return nil
 	case err != nil:
 		return fmt.Errorf("audit: settle %d: %w", c.next, err)
-	case !bytes.Equal(obj.Data, c.pending):
+	case !slices.Contains(c.tried, Fingerprint(obj.Data)):
 		return fmt.Errorf("%w: record %d was written by another writer", ErrBroken, c.next)
 	}
 	var r Record
@@ -133,15 +161,21 @@ func (c *Chain) settle(ctx context.Context) error {
 	return nil
 }
 
-// Settle finds out whether a record whose append failed landed after all.
-func (c *Chain) Settle(ctx context.Context) error {
+// Settle decides what became of the records whose append failed. When it
+// returns nil, each of them has landed or never will. If none is in the
+// store, Settle appends the filler to take the key they were sent for.
+func (c *Chain) Settle(ctx context.Context, filler Record) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.settle(ctx)
+	if err := c.settle(ctx); err != nil || len(c.tried) == 0 {
+		return err
+	}
+	_, err := c.append(ctx, filler)
+	return err
 }
 
 // LastWrite returns the sequence number of the newest record that changed a
-// file, or 0 when there is none.
+// file or its stamp, or 0 when there is none.
 func (c *Chain) LastWrite() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,31 +185,62 @@ func (c *Chain) LastWrite() uint64 {
 // Append stamps the record with its sequence number and the fingerprint of
 // the record before it, and writes it create-only. When the store's answer
 // is lost, Append reads the key back to learn whether the record landed.
+//
+// A context that has ended stops Append before it writes. From then on the
+// caller cannot interrupt it, because a write that is cut off can still
+// land later.
 func (c *Chain) Append(ctx context.Context, r Record) (Record, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.settle(ctx); err != nil {
 		return Record{}, err
 	}
-	r.Seq, r.Prev, r.LastWrite = c.next, c.prev, c.lastWrite
-	data, err := json.Marshal(r)
-	if err != nil {
-		return Record{}, fmt.Errorf("audit: encode: %w", err)
+	if err := ctx.Err(); err != nil {
+		return Record{}, fmt.Errorf("audit: append: %w", err)
 	}
-	if _, err := c.store.Write(ctx, key(r.Seq), data, storage.IfAbsent()); err != nil {
-		c.pending = data
-		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if serr := c.settle(check); serr == nil && c.next == r.Seq+1 {
-			return r, nil
-		}
-		return Record{}, fmt.Errorf("audit: append %d: %w", r.Seq, err)
-	}
-	c.advance(r, data)
-	return r, nil
+	return c.append(ctx, r)
 }
 
-// ErrBroken is returned by Verify when a chain has a gap or an edit.
+// append writes the record at the tail. The caller holds the lock.
+func (c *Chain) append(ctx context.Context, r Record) (Record, error) {
+	ctx = context.WithoutCancel(ctx)
+	for {
+		r.Seq, r.Prev, r.LastWrite = c.next, c.prev, c.lastWrite
+		data, err := json.Marshal(r)
+		if err != nil {
+			return Record{}, fmt.Errorf("audit: encode: %w", err)
+		}
+		if err = c.write(ctx, r.Seq, data); err == nil {
+			c.advance(r, data)
+			return r, nil
+		}
+		sent := Fingerprint(data)
+		c.tried = append(c.tried, sent)
+		if len(c.tried) > maxTried {
+			c.tried = c.tried[1:]
+		}
+		serr := c.settle(ctx)
+		switch {
+		case errors.Is(serr, ErrBroken):
+			return Record{}, serr
+		case c.next == r.Seq:
+			return Record{}, fmt.Errorf("audit: append %d: %w", r.Seq, err)
+		case c.prev == sent:
+			return r, nil
+		}
+		// An earlier record landed late and has the key, so this one goes
+		// after it. That happens once at most: no other record is open now.
+	}
+}
+
+func (c *Chain) write(ctx context.Context, seq uint64, data []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	return storage.Create(ctx, c.store, key(seq), data)
+}
+
+// ErrBroken means that a chain has a gap or an edit, or that another writer
+// wrote to it.
 var ErrBroken = errors.New("audit: chain broken")
 
 // Verify walks the chain in store and returns the number of records. On the
@@ -236,10 +301,12 @@ func (c *Chain) Read(ctx context.Context, seq uint64) (Record, error) {
 	return r, nil
 }
 
-// Backwards calls fn for each record from the newest to the oldest, and
-// stops when fn returns false.
-func (c *Chain) Backwards(ctx context.Context, fn func(Record) bool) error {
-	for seq := c.Last(); seq >= 1; seq-- {
+// Writes calls fn for each record that changed a file or its stamp, from the
+// newest to the first one after the given sequence number, and stops when fn
+// returns false. It follows LastWrite, so it reads no record of a read or a
+// refusal.
+func (c *Chain) Writes(ctx context.Context, after uint64, fn func(Record) bool) error {
+	for seq := c.LastWrite(); seq > after; {
 		r, err := c.Read(ctx, seq)
 		if err != nil {
 			return err
@@ -247,6 +314,10 @@ func (c *Chain) Backwards(ctx context.Context, fn func(Record) bool) error {
 		if !fn(r) {
 			return nil
 		}
+		if r.LastWrite >= seq {
+			return fmt.Errorf("%w: record %d points forward", ErrBroken, seq)
+		}
+		seq = r.LastWrite
 	}
 	return nil
 }
