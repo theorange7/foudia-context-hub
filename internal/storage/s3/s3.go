@@ -123,9 +123,16 @@ func (s *Store) Write(ctx context.Context, key string, data []byte, cond storage
 	if v, ok := cond.Version(); ok {
 		in.IfMatch = aws.String(string(v))
 	}
+	var call []func(*awss3.Options)
+	if !cond.IsAlways() {
+		// The client retries by default. If the first attempt landed and its
+		// answer was lost, the retry would fail the condition and report a
+		// conflict that did not happen.
+		call = append(call, func(o *awss3.Options) { o.Retryer = aws.NopRetryer{} })
+	}
 	for attempt := 0; ; attempt++ {
 		in.Body = bytes.NewReader(data)
-		out, err := s.client.PutObject(ctx, in)
+		out, err := s.client.PutObject(ctx, in, call...)
 		if err == nil {
 			return storage.VersionToken(aws.ToString(out.ETag)), nil
 		}
