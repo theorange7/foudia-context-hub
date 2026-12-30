@@ -39,6 +39,26 @@ type Lease struct {
 
 	mu      sync.Mutex
 	version storage.VersionToken
+	expires time.Time
+}
+
+// mine adopts the stored lease if this holder wrote it. A write whose answer
+// was lost may have landed, and then the store holds a version this holder
+// has not seen.
+func (l *Lease) mine(ctx context.Context) (bool, error) {
+	obj, err := l.store.Read(ctx, Key)
+	if errors.Is(err, storage.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var cur record
+	if json.Unmarshal(obj.Data, &cur) != nil || cur.Holder != l.holder {
+		return false, nil
+	}
+	l.version, l.expires = obj.Version, cur.Expires
+	return true, nil
 }
 
 // Acquire takes the lease. It returns ErrHeld when another holder's lease
@@ -52,7 +72,8 @@ func Acquire(ctx context.Context, store storage.Store, ttl time.Duration, now fu
 		return nil, err
 	}
 	l := &Lease{store: store, holder: hex.EncodeToString(b), ttl: ttl, now: now}
-	data, _ := json.Marshal(record{Holder: l.holder, Expires: now().UTC().Add(ttl)})
+	l.expires = now().UTC().Add(ttl)
+	data, _ := json.Marshal(record{Holder: l.holder, Expires: l.expires})
 
 	v, err := store.Write(ctx, Key, data, storage.IfAbsent())
 	if err == nil {
@@ -106,37 +127,64 @@ func AcquireWithin(ctx context.Context, store storage.Store, ttl, wait, every ti
 func (l *Lease) Renew(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	data, _ := json.Marshal(record{Holder: l.holder, Expires: l.now().UTC().Add(l.ttl)})
+	expires := l.now().UTC().Add(l.ttl)
+	data, _ := json.Marshal(record{Holder: l.holder, Expires: expires})
 	v, err := l.store.Write(ctx, Key, data, storage.IfVersion(l.version))
 	if errors.Is(err, storage.ErrPrecondition) {
-		return ErrLost
+		held, rerr := l.mine(ctx)
+		if rerr != nil {
+			return fmt.Errorf("lease: renew: %w", rerr)
+		}
+		if !held {
+			return ErrLost
+		}
+		v, err = l.store.Write(ctx, Key, data, storage.IfVersion(l.version))
+		if errors.Is(err, storage.ErrPrecondition) {
+			return ErrLost
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("lease: renew: %w", err)
 	}
-	l.version = v
+	l.version, l.expires = v, expires
 	return nil
 }
 
-// Heartbeat renews the lease every interval until ctx ends. It returns
-// ErrLost if the lease is lost, or if renewing has failed for a whole
-// lease lifetime, because another hub may then take over.
+// left is how long this hub may go on without a renewal. It stops a sixth of
+// a lifetime early, so that its last writes end before another hub can start.
+func (l *Lease) left() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.expires.Sub(l.now()) - l.ttl/6
+}
+
+// Heartbeat renews the lease every interval until ctx ends, and sooner after
+// a failure. It returns ErrLost if the lease is lost, or shortly before it
+// runs out unrenewed, because another hub may then take over.
 func (l *Lease) Heartbeat(ctx context.Context, interval time.Duration) error {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	lastOK := l.now()
+	wait := interval
 	for {
+		timer := time.NewTimer(min(wait, max(l.left(), 0)))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
-		case <-ticker.C:
-			err := l.Renew(ctx)
-			switch {
-			case err == nil:
-				lastOK = l.now()
-			case errors.Is(err, ErrLost), l.now().Sub(lastOK) >= l.ttl:
-				return ErrLost
-			}
+		case <-timer.C:
+		}
+		left := l.left()
+		if left <= 0 {
+			return ErrLost
+		}
+		try, cancel := context.WithTimeout(ctx, left)
+		err := l.Renew(try)
+		cancel()
+		switch {
+		case err == nil:
+			wait = interval
+		case errors.Is(err, ErrLost):
+			return ErrLost
+		default:
+			wait = interval / 4
 		}
 	}
 }
