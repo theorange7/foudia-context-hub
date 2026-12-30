@@ -52,7 +52,7 @@ func TestSessionClosesAfterIdleAndSurvivesARestart(t *testing.T) {
 	if _, ok := m.Touch(ctx, s.Handle, "cred-a", "", ""); ok {
 		t.Error("an idle session is still live")
 	}
-	all, err := m.Since(ctx, time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC))
+	all, _, err := m.Since(ctx, time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC), 10, everything)
 	if err != nil || len(all) != 1 {
 		t.Fatalf("Since = %+v, %v", all, err)
 	}
@@ -63,7 +63,7 @@ func TestSessionClosesAfterIdleAndSurvivesARestart(t *testing.T) {
 	if len(got.Checkpoints) != 1 || got.Checkpoints[0].Text != "chose bed 3" || len(got.Written) != 1 {
 		t.Errorf("session = %+v", got)
 	}
-	if later, _ := m.Since(ctx, clock.Add(time.Hour)); len(later) != 0 {
+	if later, _, _ := m.Since(ctx, clock.Add(time.Hour), 10, everything); len(later) != 0 {
 		t.Errorf("sessions since a later time = %+v", later)
 	}
 }
