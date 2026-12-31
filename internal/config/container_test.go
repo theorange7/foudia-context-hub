@@ -39,6 +39,39 @@ func TestContainerRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTheHostKeepsTheWebhookKey(t *testing.T) {
+	c, s := hosted()
+	c.Alerts = config.Alerts{WebhookURL: "https://hooks.example.com", WebhookKeyOnHost: true}
+	vars, err := config.ForContainer(c, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, good := range map[string]bool{"made-up-key\n": true, "": false, "Bearer made-up-key": false} {
+		vars[config.WebhookKeyEnv] = key
+		got, keys, err := config.FromContainer(func(k string) string { return vars[k] })
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, err := got.AlertSender(keys)
+		if good != (err == nil && sender != nil) {
+			t.Errorf("key %q: %v", key, err)
+		}
+		if good && keys.WebhookKey != "made-up-key" {
+			t.Errorf("key = %q", keys.WebhookKey)
+		}
+		if err != nil && strings.Contains(err.Error(), "made-up") {
+			t.Error("the error holds the key")
+		}
+	}
+	// Without the setting, a stray variable changes nothing.
+	c, s = hosted()
+	vars, _ = config.ForContainer(c, s)
+	vars[config.WebhookKeyEnv] = "made-up-key"
+	if _, keys, err := config.FromContainer(func(k string) string { return vars[k] }); err != nil || keys.WebhookKey != "" {
+		t.Errorf("a stray key was taken: %v", err)
+	}
+}
+
 func TestContainerRefuses(t *testing.T) {
 	for name, change := range map[string]func(*config.Config, *config.Secrets){
 		"no public address": func(c *config.Config, _ *config.Secrets) { c.PublicURL = "" },
@@ -48,6 +81,10 @@ func TestContainerRefuses(t *testing.T) {
 		},
 		"no GitHub secret": func(c *config.Config, _ *config.Secrets) { c.Auth.GitHubClientID, c.Auth.GitHubUserID = "x", 1 },
 		"no bot token":     func(c *config.Config, _ *config.Secrets) { c.Alerts.TelegramChatID = 1 },
+		"no webhook key":   func(c *config.Config, _ *config.Secrets) { c.Alerts.WebhookURL = "https://hooks.example.com" },
+		"two channels": func(c *config.Config, s *config.Secrets) {
+			c.Alerts.WebhookURL, c.Alerts.TelegramChatID, s.WebhookKey, s.TelegramToken = "https://hooks.example.com", 1, "made-up-key", "x"
+		},
 	} {
 		c, s := hosted()
 		change(c, s)

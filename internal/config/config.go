@@ -180,6 +180,15 @@ type Alerts struct {
 	TelegramChatID int64 `json:"telegram_chat_id,omitempty"`
 	// TelegramAPI overrides the Bot API's address, for a server of your own.
 	TelegramAPI string `json:"telegram_api,omitempty"`
+	// WebhookURL turns on delivery to a webhook instead. Its key is in
+	// secrets.json.
+	WebhookURL string `json:"webhook_url,omitempty"`
+	// WebhookKeyOnHost says that the owner gave the webhook's key to the
+	// host's secret store as ALERT_WEBHOOK_KEY, and secrets.json has none.
+	WebhookKeyOnHost bool `json:"webhook_key_on_host,omitempty"`
+	// InfoAfter is how many events within an hour send an info alert, by
+	// alert. 0 keeps it in the log. What is not listed takes its default.
+	InfoAfter map[alert.Kind]int `json:"info_after,omitempty"`
 }
 
 // StorageKey is one runtime storage credential.
@@ -200,6 +209,8 @@ type Secrets struct {
 	GitHubClientSecret string `json:"github_client_secret,omitempty"`
 	// TelegramToken belongs to the bot that sends alerts.
 	TelegramToken string `json:"telegram_bot_token,omitempty"`
+	// WebhookKey goes to the alert webhook as a bearer token.
+	WebhookKey string `json:"alert_webhook_key,omitempty"`
 }
 
 // Defaults returns a config with every default set.
@@ -265,6 +276,20 @@ func (c *Config) Validate() error {
 	if c.Alerts.TelegramAPI != "" {
 		if err := alert.CheckTelegramAPI(c.Alerts.TelegramAPI); err != nil {
 			bad("telegram_api: %v", err)
+		}
+	}
+	if err := alert.CheckInfoAfter(c.Alerts.InfoAfter); err != nil {
+		bad("info_after: %v", err)
+	}
+	if c.Alerts.WebhookKeyOnHost && c.Alerts.WebhookURL == "" {
+		bad("webhook_key_on_host goes with a webhook_url")
+	}
+	if c.Alerts.WebhookURL != "" {
+		if err := alert.CheckWebhookURL(c.Alerts.WebhookURL); err != nil {
+			bad("webhook_url: %v", err)
+		}
+		if c.Alerts.TelegramChatID != 0 {
+			bad("alerts go to a webhook or to Telegram, not to both")
 		}
 	}
 	if c.Auth.AccessTTL <= 0 || c.Auth.RefreshTTL < c.Auth.AccessTTL || c.Auth.CuratorTTL <= 0 || c.Sessions.IdleTimeout <= 0 || c.Lease.Heartbeat <= 0 || c.Lease.TTL < 2*c.Lease.Heartbeat {
@@ -338,6 +363,16 @@ func (a Auth) validate(publicURL string, bad func(string, ...any)) {
 // only.
 func (c *Config) AlertSender(s *Secrets) (alert.Sender, error) {
 	switch {
+	case c.Alerts.WebhookURL != "":
+		if c.Alerts.WebhookKeyOnHost {
+			if err := alert.CheckWebhookKey(s.WebhookKey); err != nil {
+				return nil, fmt.Errorf("the key in the host's %s: %w", WebhookKeyEnv, err)
+			}
+		}
+		if s.WebhookKey == "" {
+			return nil, errors.New("alerts are on and secrets.json holds no webhook key. Run hubctl alerts --webhook-url")
+		}
+		return &alert.Webhook{URL: c.Alerts.WebhookURL, Key: s.WebhookKey}, nil
 	case c.Alerts.TelegramChatID == 0:
 		return nil, nil
 	case s.TelegramToken == "":

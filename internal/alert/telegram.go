@@ -31,11 +31,15 @@ func CheckTelegramToken(token string) error {
 // CheckTelegramAPI reports whether an address may receive the bot token.
 func CheckTelegramAPI(raw string) error {
 	u, err := url.Parse(raw)
-	if err == nil && u.Host != "" && u.User == nil && u.RawQuery == "" &&
-		(u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost")) {
+	if err == nil && u.Host != "" && u.User == nil && u.RawQuery == "" && safeScheme(u) {
 		return nil
 	}
 	return errors.New("the Telegram API address must be https, or http on this computer")
+}
+
+// safeScheme reports whether a secret sent to u stays private on the way.
+func safeScheme(u *url.URL) bool {
+	return u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost")
 }
 
 // Telegram sends messages to one chat through a bot.
@@ -57,9 +61,10 @@ type SendError struct {
 	text      string
 }
 
-func (e *SendError) Error() string { return "telegram: " + e.text }
+func (e *SendError) Error() string { return e.text }
 
-var telegramHTTP = &http.Client{
+// sendHTTP follows no redirect, so a secret goes only where the owner said.
+var sendHTTP = &http.Client{
 	Timeout:       10 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
@@ -77,11 +82,11 @@ func (t *Telegram) call(ctx context.Context, method string, in, out any) error {
 		api = TelegramAPI
 	}
 	if hc == nil {
-		hc = telegramHTTP
+		hc = sendHTTP
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(api, "/")+"/bot"+t.Token+"/"+method, bytes.NewReader(body))
 	if err != nil {
-		return &SendError{Permanent: true, text: "the address does not parse"}
+		return &SendError{Permanent: true, text: "telegram: the address does not parse"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(req)
@@ -90,7 +95,7 @@ func (t *Telegram) call(ctx context.Context, method string, in, out any) error {
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return &SendError{text: scrub(err.Error())}
+		return &SendError{text: "telegram: " + scrub(err.Error())}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var reply struct {
@@ -107,25 +112,26 @@ func (t *Telegram) call(ctx context.Context, method string, in, out any) error {
 	}
 	switch {
 	case err != nil:
-		return &SendError{text: fmt.Sprintf("status %d with an answer that does not parse", resp.StatusCode)}
+		return &SendError{text: fmt.Sprintf("telegram: status %d with an answer that does not parse", resp.StatusCode)}
 	case !reply.OK:
 		return &SendError{
 			RetryAfter: time.Duration(reply.Parameters.RetryAfter) * time.Second,
 			Permanent:  resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests,
-			text:       scrub(clean(reply.Description)) + " (" + strconv.Itoa(resp.StatusCode) + ")",
+			text:       "telegram: " + scrub(clean(reply.Description)) + " (" + strconv.Itoa(resp.StatusCode) + ")",
 		}
 	}
 	if out == nil {
 		return nil
 	}
 	if err := json.Unmarshal(reply.Result, out); err != nil {
-		return &SendError{text: "the answer does not parse"}
+		return &SendError{text: "telegram: the answer does not parse"}
 	}
 	return nil
 }
 
 // Send delivers one plain text message.
-func (t *Telegram) Send(ctx context.Context, text string) error {
+func (t *Telegram) Send(ctx context.Context, m Message) error {
+	text := m.Text
 	if r := []rune(text); len(r) > 4000 {
 		text = string(r[:4000])
 	}

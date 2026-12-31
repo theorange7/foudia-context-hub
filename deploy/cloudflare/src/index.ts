@@ -28,10 +28,15 @@ async function digest(text: string): Promise<string> {
 	return [...new Uint8Array(sum).slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// ALERT_WEBHOOK_KEY is optional, and the owner sets it in the dashboard. It is
+// not in cloudflare.config.ts, because a deploy fails when a secret named there
+// has no value.
+type Vars = Env & { ALERT_WEBHOOK_KEY?: string };
+
 type Failures = { version: string; count: number; until: number };
 
 /** Hub runs the one container that holds the hub. */
-export class Hub extends DurableObject<Env> {
+export class Hub extends DurableObject<Vars> {
 	private starting: Promise<number> | undefined;
 	private stopping: Promise<void> | undefined;
 	private watching: Promise<void> | undefined;
@@ -91,7 +96,14 @@ export class Hub extends DurableObject<Env> {
 			throw new Error("the hub image is missing");
 		}
 		// A deploy with a new image, config or key replaces the running hub.
-		const version = await digest([image, this.env.HUB_JSON, this.env.SECRETS_JSON].join("\n"));
+		const env: Record<string, string> = {
+			HUB_JSON: this.env.HUB_JSON,
+			SECRETS_JSON: this.env.SECRETS_JSON,
+		};
+		if (this.env.ALERT_WEBHOOK_KEY) {
+			env["ALERT_WEBHOOK_KEY"] = this.env.ALERT_WEBHOOK_KEY;
+		}
+		const version = await digest([image, ...Object.values(env)].join("\n"));
 		if (container.running && !this.current) {
 			const running = await container.inspect();
 			if (running?.labels?.["version"] !== version) {
@@ -108,7 +120,7 @@ export class Hub extends DurableObject<Env> {
 				image,
 				instance: "lite",
 				enableInternet: true,
-				env: { HUB_JSON: this.env.HUB_JSON, SECRETS_JSON: this.env.SECRETS_JSON },
+				env,
 				labels: { version },
 			});
 			this.wasReady = false;

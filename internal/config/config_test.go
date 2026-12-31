@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/theorange7/foudia-context-hub/internal/alert"
 )
 
 func valid() *Config {
@@ -77,10 +79,11 @@ func TestValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests := map[string]func(*Config){
-		"a public listen address": func(c *Config) { c.Listen = "0.0.0.0:8787" },
-		"a plain http public URL": func(c *Config) { c.PublicURL = "http://hub.example.org" },
-		"a shared container":      func(c *Config) { c.Spaces[0].Container = c.Storage.InstanceContainer },
-		"a shared credential":     func(c *Config) { c.Spaces[0].CredentialRef = c.Storage.CredentialRef },
+		"a number for a critical alert": func(c *Config) { c.Alerts.InfoAfter = map[alert.Kind]int{alert.ChainBreak: 2} },
+		"a public listen address":       func(c *Config) { c.Listen = "0.0.0.0:8787" },
+		"a plain http public URL":       func(c *Config) { c.PublicURL = "http://hub.example.org" },
+		"a shared container":            func(c *Config) { c.Spaces[0].Container = c.Storage.InstanceContainer },
+		"a shared credential":           func(c *Config) { c.Spaces[0].CredentialRef = c.Storage.CredentialRef },
 		"a repeated space": func(c *Config) {
 			s := c.Spaces[0]
 			s.Container, s.CredentialRef = "other", "other"

@@ -15,12 +15,21 @@ const (
 	BadCredential    Kind = "bad_credential"
 	ClientRegistered Kind = "client_registered"
 	CuratorSignin    Kind = "curator_signin"
+	AgentSignin      Kind = "agent_signin"
 	DenialBurst      Kind = "denial_burst"
 	RateSpike        Kind = "rate_spike"
 	ChainBreak       Kind = "chain_break"
 	StorageFailure   Kind = "storage_failure"
 	LeaseConflict    Kind = "lease_conflict"
 	NameFlagged      Kind = "name_flagged"
+)
+
+// Reasons that decide how grave an alert is.
+const (
+	// ReasonNotStarted marks a hub that could not start.
+	ReasonNotStarted = "not_started"
+	// ReasonRepeated marks a storage call that is not the first to fail.
+	ReasonRepeated = "repeated"
 )
 
 // Alert is one notice.

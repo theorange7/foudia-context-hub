@@ -106,13 +106,13 @@ func TestRepeatsAreCounted(t *testing.T) {
 	b := newBot(t)
 	q, c, _ := start(t, b, "")
 	for range 50 {
-		q.Notify(context.Background(), bad("missing", ""))
+		q.Notify(context.Background(), Alert{Kind: LeaseConflict})
 	}
-	// A flood of harmless ones hides neither of these.
-	q.Notify(context.Background(), bad("revoked", "scribe"))
+	// A flood of one kind hides neither of these.
+	q.Notify(context.Background(), Alert{Kind: ChainBreak})
 	q.Notify(context.Background(), bad("refresh_reused", "scribe"))
 	flush(q)
-	if got := b.texts(); len(got) != 3 || !strings.Contains(got[1], "revoked") || !strings.Contains(got[2], "refresh_reused") {
+	if got := b.texts(); len(got) != 3 || !strings.Contains(got[1], "chain_break") || !strings.Contains(got[2], "refresh_reused") {
 		t.Fatalf("messages = %q", got)
 	}
 	c.pass(quietFor)
@@ -129,10 +129,81 @@ func TestRepeatsAreCounted(t *testing.T) {
 	}
 	for range 2 {
 		q.Notify(context.Background(), Alert{Kind: CuratorSignin})
+		q.Notify(context.Background(), Alert{Kind: AgentSignin, Detail: map[string]string{"alias": "scribe"}})
 	}
 	flush(q)
-	if got := b.texts(); len(got) != 6 {
-		t.Errorf("a curator sign-in was held back: %d messages", len(got))
+	if got := b.texts(); len(got) != 8 {
+		t.Errorf("a sign-in was held back: %d messages", len(got))
+	}
+}
+
+func TestInfoAlertsWaitForEnough(t *testing.T) {
+	b, state := newBot(t), filepath.Join(t.TempDir(), "alerts.json")
+	q, c, _ := start(t, b, state)
+	rejected := Alert{Kind: SigninRejected}
+	sent := 0
+	step := func(what string, wait time.Duration, events, want int) {
+		t.Helper()
+		c.pass(wait)
+		q.digest()
+		for range events {
+			q.Notify(context.Background(), rejected)
+		}
+		flush(q)
+		if got := len(b.texts()) - sent; got != want {
+			t.Errorf("%s: %d messages, want %d", what, got, want)
+		}
+		sent = len(b.texts())
+	}
+	step("four of five", 0, 4, 0)
+	step("the first four are too old", 61*time.Minute, 1, 0)
+	step("three more, late in the hour", 55*time.Minute, 3, 0)
+	step("the hour slides", 10*time.Minute, 1, 0) // one left, so four
+	step("the fifth", time.Minute, 1, 1)
+	if got := b.texts()[0]; !strings.Contains(got, "5 of these since") {
+		t.Errorf("message = %q", got)
+	}
+	step("a flood after it", time.Minute, 40, 0)
+	step("its count", time.Hour, 0, 1)
+	if got := b.texts()[1]; !strings.Contains(got, "40 like this") {
+		t.Errorf("message = %q", got)
+	}
+	step("a trickle after it", 59*time.Minute, 2, 0)
+	step("a trickle is not worth a count", 2*time.Minute, 0, 0)
+	step("but it counts towards the next", time.Minute, 3, 1)
+
+	// A failed one goes out with the next event, not five later.
+	c.pass(3 * time.Hour)
+	q.digest()
+	b.answers = []string{`400 {"ok":false,"description":"no"}`}
+	step("one that fails", 0, 5, 1)
+	step("the next", 0, 1, 1)
+}
+
+func TestTheOwnerSetsTheNumbers(t *testing.T) {
+	b := newBot(t)
+	q, _, _ := start(t, b, "")
+	q.opts.InfoAfter = map[Kind]int{NameFlagged: 1, AgentSignin: 0}
+	for _, k := range []Kind{NameFlagged, AgentSignin, ClientRegistered, StorageFailure} {
+		q.Notify(context.Background(), Alert{Kind: k})
+	}
+	flush(q)
+	if got := b.texts(); len(got) != 1 || !strings.Contains(got[0], "name_flagged") {
+		t.Errorf("messages = %q", got)
+	}
+	for _, k := range AllKinds {
+		_, info := infoAfter[k]
+		if info != (NewMessage("demo", Alert{Kind: k}).Severity == Info) {
+			t.Errorf("%s: a number is for an info alert, and each has one", k)
+		}
+	}
+	for name, own := range map[string]map[Kind]int{"unknown": {"nope": 1}, "critical": {ChainBreak: 5}, "negative": {SigninRejected: -1}, "huge": {SigninRejected: 5000}} {
+		if CheckInfoAfter(own) == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := CheckInfoAfter(map[Kind]int{SigninRejected: 0, BadCredential: 3}); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -164,19 +235,19 @@ func TestDeliveryTriesAgain(t *testing.T) {
 	b := newBot(t)
 	b.answers = []string{`429 {"ok":false,"description":"Too Many Requests","parameters":{"retry_after":0}}`, `502 <html>`}
 	q, _, log := start(t, b, "")
-	q.Notify(context.Background(), bad("revoked", "scribe"))
+	q.Notify(context.Background(), Alert{Kind: ChainBreak})
 	flush(q)
 	if got := b.texts(); len(got) != 3 || strings.Contains(log.String(), "not delivered") {
 		t.Errorf("%d tries, log %s", len(got), log)
 	}
 	b.answers = []string{`400 {"ok":false,"description":"Bad Request: chat not found"}`}
-	q.Notify(context.Background(), bad("unknown", ""))
+	q.Notify(context.Background(), Alert{Kind: LeaseConflict})
 	flush(q)
 	if got := b.texts(); len(got) != 4 || !strings.Contains(log.String(), "chat not found") {
 		t.Errorf("a hopeless message was tried %d times, log %s", len(got)-3, log)
 	}
 	// The failure does not start a quiet time.
-	q.Notify(context.Background(), bad("unknown", ""))
+	q.Notify(context.Background(), Alert{Kind: LeaseConflict})
 	flush(q)
 	if got := b.texts(); len(got) != 5 {
 		t.Error("the alert after a failed one was held back")
@@ -191,13 +262,13 @@ func TestTokenStaysOutOfErrors(t *testing.T) {
 	tg := &Telegram{Token: token, ChatID: 42, API: b.URL}
 	moved := httptest.NewServer(http.RedirectHandler("http://127.0.0.1:1/elsewhere", http.StatusFound))
 	defer moved.Close()
-	errs := []error{tg.Send(context.Background(), "x")}
+	errs := []error{tg.Send(context.Background(), Message{Text: "x"})}
 	for _, api := range []string{"http://127.0.0.1:1", moved.URL, "http://bad host"} {
-		errs = append(errs, (&Telegram{Token: token, API: api}).Send(context.Background(), "x"))
+		errs = append(errs, (&Telegram{Token: token, API: api}).Send(context.Background(), Message{Text: "x"}))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	errs = append(errs, tg.Send(ctx, "x"))
+	errs = append(errs, tg.Send(ctx, Message{Text: "x"}))
 	for i, err := range errs {
 		if err == nil || strings.Contains(fmt.Sprintf("%v %+v", err, err), token[:12]) {
 			t.Errorf("error %d = %v", i, err)
@@ -227,7 +298,7 @@ func TestTextCarriesOnlyListedDetails(t *testing.T) {
 		}
 	}
 	b := newBot(t)
-	if err := (&Telegram{Token: token, ChatID: 42, API: b.URL}).Send(context.Background(), "a_b <c>"); err != nil {
+	if err := (&Telegram{Token: token, ChatID: 42, API: b.URL}).Send(context.Background(), Message{Text: "a_b <c>"}); err != nil {
 		t.Fatal(err)
 	}
 	if m := b.got[0]; m["parse_mode"] != nil || m["text"] != "a_b <c>" || m["chat_id"] != 42.0 {

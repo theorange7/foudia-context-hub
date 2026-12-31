@@ -111,14 +111,20 @@ func serve(ctx context.Context, stop context.CancelFunc, c *config.Config, set *
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	sender, err := c.AlertSender(secrets)
-	if err != nil {
+	switch {
+	case err != nil && m.container && c.Alerts.WebhookKeyOnHost:
+		// hubctl cannot check a key that is kept at the host. A bad one costs
+		// the alerts, not the hub.
+		logger.Error("alerts go to the log only", "error", err.Error())
+		sender = nil
+	case err != nil:
 		return err
 	}
 	state := ""
 	if m.dir != "" {
 		state = filepath.Join(m.dir, config.AlertState)
 	}
-	alerts := alert.NewQueue(alert.QueueOptions{Instance: c.Instance, Sender: sender, Logger: logger, StatePath: state})
+	alerts := alert.NewQueue(alert.QueueOptions{Instance: c.Instance, Sender: sender, Logger: logger, StatePath: state, InfoAfter: c.Alerts.InfoAfter})
 	// The queue outlives ctx, so that an alert about a failed start or about
 	// the last requests still goes out.
 	alertCtx, stopAlerts := context.WithCancel(context.WithoutCancel(ctx))
@@ -277,7 +283,7 @@ func signIn(c *config.Config, secrets *config.Secrets, registry *identity.Regist
 // startFailure is the alert for a hub that could not start.
 func startFailure(err error) alert.Alert {
 	a := alert.Alert{Kind: alert.StorageFailure, Time: time.Now().UTC(), Detail: map[string]string{
-		"detail": "the hub could not start. Its log says why"}}
+		"reason": alert.ReasonNotStarted, "detail": "the hub could not start. Its log says why"}}
 	switch {
 	case errors.Is(err, lease.ErrHeld):
 		a.Kind, a.Detail["detail"] = alert.LeaseConflict, "this hub did not start, because another holds the lease"

@@ -10,23 +10,30 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
+// Message is one alert as a channel delivers it.
+type Message struct {
+	Kind     Kind
+	Severity Severity
+	Text     string
+	// Test marks a message that reports nothing.
+	Test bool
+}
+
 // Sender delivers one message.
 type Sender interface {
-	Send(ctx context.Context, text string) error
+	Send(ctx context.Context, m Message) error
 }
 
 // ErrNoChannel means alerts only reach the log.
 var ErrNoChannel = errors.New("no alert channel is set. Run hubctl alerts")
 
 const (
-	// quietFor is how long repeats of an alert are held back. They then go
-	// out as one count.
-	quietFor = 10 * time.Minute
 	maxQueue = 200
 	attempts = 6
 )
@@ -37,6 +44,8 @@ type QueueOptions struct {
 	// Sender delivers messages. Nil leaves alerts in the log only.
 	Sender Sender
 	Logger *slog.Logger
+	// InfoAfter overrides how many events within an hour send an info alert.
+	InfoAfter map[Kind]int
 	// StatePath is a file that remembers when each alert was last sent. A
 	// service manager restarts a hub that cannot start, over and over, and
 	// the file keeps that to one message. Empty keeps no file.
@@ -48,17 +57,37 @@ type QueueOptions struct {
 
 // entry is one alert and what has happened to it lately.
 type entry struct {
-	Last   time.Time `json:"last"`
-	Held   int       `json:"held,omitempty"`
-	Latest *Alert    `json:"latest,omitempty"`
+	// Last is when it was last sent. Zero means that it is being counted.
+	Last time.Time `json:"last"`
+	// Recent holds the times of the latest events, for an alert that needs
+	// more than one.
+	Recent []time.Time `json:"recent,omitempty"`
+	Held   int         `json:"held,omitempty"`
+	Latest *Alert      `json:"latest,omitempty"`
 }
 
 type message struct {
-	key, text string
+	key string
+	Message
 }
 
-// Queue logs every alert and delivers it in the background. The first of
-// its kind goes out at once. Repeats are counted and sent as one message.
+// note adds an event and forgets those that no longer count.
+func (e *entry) note(now time.Time, r rule) {
+	if r.need < 2 {
+		return
+	}
+	e.Recent = append(e.Recent, now)
+	e.forget(now, r)
+	e.Recent = e.Recent[max(0, len(e.Recent)-r.need):]
+}
+
+func (e *entry) forget(now time.Time, r rule) {
+	e.Recent = slices.DeleteFunc(e.Recent, func(t time.Time) bool { return now.Sub(t) > r.window })
+}
+
+// Queue logs every alert and delivers it in the background. A critical one
+// goes out at once, and an info one after as many events as its rule asks
+// for. Repeats are counted and sent as one message.
 type Queue struct {
 	opts QueueOptions
 	ch   chan message
@@ -107,6 +136,12 @@ func key(a Alert) string {
 	return strings.Join([]string{string(a.Kind), a.Detail["reason"], a.Detail["alias"], a.Detail["container"]}, "|")
 }
 
+// kept returns as much of an alert as its rule depends on.
+func kept(key string) Alert {
+	parts := append(strings.Split(key, "|"), "")
+	return Alert{Kind: Kind(parts[0]), Detail: map[string]string{"reason": parts[1]}}
+}
+
 // Notify logs an alert and queues it. It never waits for the network.
 func (q *Queue) Notify(ctx context.Context, a Alert) {
 	q.opts.Logger.LogAttrs(ctx, slog.LevelWarn, "alert", slog.String("kind", string(a.Kind)), slog.Any("detail", a.Detail))
@@ -115,18 +150,33 @@ func (q *Queue) Notify(ctx context.Context, a Alert) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	r := q.rule(a)
+	if r.need == 0 {
+		return
+	}
 	now, k := q.opts.Now(), key(a)
 	e := q.entries[k]
-	if e != nil && now.Sub(e.Last) < quietFor && a.Kind != CuratorSignin {
+	if e == nil {
+		e = &entry{}
+		q.entries[k] = e
+	}
+	e.note(now, r)
+	switch {
+	case now.Sub(e.Last) < r.window && !r.always:
 		e.Held++
 		e.Latest = &a
-	} else {
-		text := Text(q.opts.Instance, a)
-		if e != nil && e.Held > 0 {
-			text += fmt.Sprintf("\nbefore this: %d more since %s", e.Held, e.Last.UTC().Format(time.RFC3339))
+	case len(e.Recent) < r.need && r.need > 1:
+		// Too few so far. The log has them.
+		*e = entry{Recent: e.Recent}
+	default:
+		m := NewMessage(q.opts.Instance, a)
+		if r.need > 1 {
+			m.Text += fmt.Sprintf("\n%d of these since %s. This is the latest", len(e.Recent), e.Recent[0].UTC().Format(time.RFC3339))
+		} else if e.Held > 0 {
+			m.Text += fmt.Sprintf("\nbefore this: %d more since %s", e.Held, e.Last.UTC().Format(time.RFC3339))
 		}
-		q.entries[k] = &entry{Last: now}
-		q.enqueue(message{k, text})
+		*e = entry{Last: now, Recent: e.Recent}
+		q.enqueue(message{k, m})
 	}
 	q.save()
 }
@@ -140,10 +190,19 @@ func (q *Queue) enqueue(m message) {
 		}
 		q.pending++
 	default:
-		// The next one of its kind gets a fresh try.
-		delete(q.entries, m.key)
+		q.again(m.key)
 		q.opts.Logger.Error("alert dropped, the queue is full", "alert", m.key)
 	}
+}
+
+// again lets the next event of its kind have a fresh try. The caller holds
+// q.mu.
+func (q *Queue) again(key string) {
+	if e := q.entries[key]; e != nil && len(e.Recent) > 0 {
+		*e = entry{Recent: e.Recent}
+		return
+	}
+	delete(q.entries, key)
 }
 
 // save writes the state file. The caller holds q.mu.
@@ -179,22 +238,33 @@ func writeFile(path string, data []byte) error {
 }
 
 // digest sends the count of what was held back once its quiet time is over.
+// An info alert is sent again only if enough was held back.
 func (q *Queue) digest() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now, changed := q.opts.Now(), false
 	for k, e := range q.entries {
-		if now.Sub(e.Last) < quietFor {
+		r := q.rule(kept(k))
+		if now.Sub(e.Last) < r.window {
+			continue
+		}
+		if e.Held == 0 || e.Latest == nil || e.Held < r.need || r.need == 0 {
+			// What was held back still counts towards the next one.
+			e.forget(now, r)
+			if len(e.Recent) == 0 {
+				delete(q.entries, k)
+				changed = true
+			} else if !e.Last.IsZero() {
+				*e = entry{Recent: e.Recent}
+				changed = true
+			}
 			continue
 		}
 		changed = true
-		if e.Held == 0 || e.Latest == nil {
-			delete(q.entries, k)
-			continue
-		}
-		text := fmt.Sprintf("%s\n%d like this since %s. This is the latest", Text(q.opts.Instance, *e.Latest), e.Held, e.Last.UTC().Format(time.RFC3339))
-		q.entries[k] = &entry{Last: now}
-		q.enqueue(message{k, text})
+		m := NewMessage(q.opts.Instance, *e.Latest)
+		m.Text += fmt.Sprintf("\n%d like this since %s. This is the latest", e.Held, e.Last.UTC().Format(time.RFC3339))
+		*e = entry{Last: now}
+		q.enqueue(message{k, m})
 	}
 	if changed {
 		q.save()
@@ -212,12 +282,11 @@ func (q *Queue) Run(ctx context.Context) {
 		case <-tick.C:
 			q.digest()
 		case m := <-q.ch:
-			err := q.deliver(ctx, m.text)
+			err := q.deliver(ctx, m.Message)
 			q.mu.Lock()
 			if err != nil {
 				q.opts.Logger.Error("alert not delivered", "alert", m.key, "error", err.Error())
-				// The next one of its kind gets a fresh try.
-				delete(q.entries, m.key)
+				q.again(m.key)
 				q.save()
 			}
 			if q.pending--; q.pending == 0 {
@@ -229,13 +298,13 @@ func (q *Queue) Run(ctx context.Context) {
 }
 
 // deliver sends one message, and tries again while that can help.
-func (q *Queue) deliver(ctx context.Context, text string) error {
+func (q *Queue) deliver(ctx context.Context, m Message) error {
 	q.send.Lock()
 	defer q.send.Unlock()
 	var err error
 	for i := range attempts {
 		wait := q.opts.Gap
-		if err = q.opts.Sender.Send(ctx, text); err != nil {
+		if err = q.opts.Sender.Send(ctx, m); err != nil {
 			var se *SendError
 			if errors.As(err, &se) && se.Permanent {
 				return err
@@ -281,7 +350,9 @@ func (q *Queue) Test(ctx context.Context, k Kind) error {
 	q.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "alert_test", slog.String("kind", string(k)))
 	q.send.Lock()
 	defer q.send.Unlock()
-	err := q.opts.Sender.Send(ctx, "TEST, nothing is wrong\n"+Text(q.opts.Instance, a))
+	m := NewMessage(q.opts.Instance, a)
+	m.Test, m.Severity, m.Text = true, Info, "TEST, nothing is wrong\n"+m.Text
+	err := q.opts.Sender.Send(ctx, m)
 	select {
 	case <-ctx.Done():
 	case <-time.After(q.opts.Gap):

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // A hub in a container has no config directory. The platform's secret store
@@ -11,6 +12,9 @@ import (
 const (
 	HubEnv     = "HUB_JSON"
 	SecretsEnv = "SECRETS_JSON"
+	// WebhookKeyEnv is optional. The owner sets it at the host, and it counts
+	// only when the config has webhook_key_on_host.
+	WebhookKeyEnv = "ALERT_WEBHOOK_KEY"
 )
 
 const (
@@ -49,8 +53,10 @@ func ForContainer(c *Config, s *Secrets) (map[string]string, error) {
 	if c.Auth.SignIn() && s.GitHubClientSecret == "" {
 		return nil, errors.New("sign-in is on and secrets.json holds no GitHub client secret. Run hubctl sign-in")
 	}
-	if _, err := c.AlertSender(s); err != nil {
-		return nil, err
+	if !c.Alerts.WebhookKeyOnHost {
+		if _, err := c.AlertSender(s); err != nil {
+			return nil, err
+		}
 	}
 	hub, err := json.Marshal(c)
 	if err != nil {
@@ -81,6 +87,9 @@ func FromContainer(getenv func(string) string) (*Config, *Secrets, error) {
 	if err := decode([]byte(secrets), s); err != nil {
 		// The decoder's message can quote the value, so it is not passed on.
 		return nil, nil, fmt.Errorf("config: %s does not parse", SecretsEnv)
+	}
+	if c.Alerts.WebhookKeyOnHost {
+		s.WebhookKey = strings.TrimSpace(getenv(WebhookKeyEnv))
 	}
 	c.Listen, c.AdminSocket, c.ClientAddressHeader = ContainerListen, ContainerSocket, ContainerAddressHeader
 	return c, s, nil

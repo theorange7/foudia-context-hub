@@ -77,7 +77,7 @@ var commands = map[string]cmd{
 	"provision":      {"create the containers, their locks and one key for each", (*run).provision},
 	"storage-key":    {"load one storage key from standard input", (*run).storageKey},
 	"sign-in":        {"let clients sign in through a browser, with GitHub proving it is you", (*run).signIn},
-	"alerts":         {"send alerts to a Telegram chat", (*run).alerts},
+	"alerts":         {"send alerts to a webhook or a Telegram chat", (*run).alerts},
 	"cloudflare":     {"write the secrets file that deploys this instance to Cloudflare", (*run).cloudflare},
 	"check-store":    {"check the live store against the storage contract", (*run).checkStore},
 	"verify-log":     {"walk the audit chains and report the first break", (*run).verifyLog},
