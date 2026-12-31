@@ -285,14 +285,14 @@ func post(t *testing.T, url, token string) *http.Response {
 	return res
 }
 
-func TestNoCredentialGets401AndAnAlert(t *testing.T) {
+func TestABadCredentialGets401(t *testing.T) {
 	tests := []struct {
-		name   string
-		token  func(t *testing.T, f *fixture) string
-		reason string
+		name  string
+		token func(t *testing.T, f *fixture) string
+		alert string // its reason. Empty means that it is only on record
 	}{
-		{"missing", func(*testing.T, *fixture) string { return "" }, "missing"},
-		{"unknown", func(*testing.T, *fixture) string { return "hub_0000_nope" }, "unknown"},
+		{"missing", func(*testing.T, *fixture) string { return "" }, ""},
+		{"unknown", func(*testing.T, *fixture) string { return "hub_0000_nope" }, ""},
 		{"revoked", func(t *testing.T, f *fixture) string {
 			cred, token, err := f.identity.Enrol(context.Background(), identity.EnrolRequest{Alias: "gone"})
 			if err != nil {
@@ -315,8 +315,11 @@ func TestNoCredentialGets401AndAnAlert(t *testing.T) {
 				t.Errorf("WWW-Authenticate = %q, want a resource_metadata pointer", h)
 			}
 			alerts := f.alerts.Alerts()
-			if len(alerts) != 1 || alerts[0].Kind != alert.BadCredential || alerts[0].Detail["reason"] != tt.reason {
-				t.Fatalf("alerts = %+v, want one bad_credential with reason %s", alerts, tt.reason)
+			if tt.alert == "" && len(alerts) != 0 {
+				t.Errorf("alerts = %+v, want none", alerts)
+			}
+			if tt.alert != "" && (len(alerts) != 1 || alerts[0].Kind != alert.BadCredential || alerts[0].Detail["reason"] != tt.alert) {
+				t.Fatalf("alerts = %+v, want one bad_credential with reason %s", alerts, tt.alert)
 			}
 			recs := chainRecords(t, f.instance)
 			if len(recs) != 1 || recs[0].Outcome != "unauthenticated" {

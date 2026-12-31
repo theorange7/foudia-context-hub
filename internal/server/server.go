@@ -132,6 +132,9 @@ type Hub struct {
 
 	uncounted sync.Mutex
 	skipped   map[string]int // refusals by outcome that got no record
+
+	failing  sync.Mutex
+	failures [storageRepeats - 1]time.Time // the last failed storage calls
 }
 
 // Limits are counts per minute, except DenialBurst.
@@ -152,6 +155,13 @@ type Limits struct {
 var DefaultLimits = Limits{PerCredential: 300, PerAddress: 60, RateSpike: 600, DenialBurst: 10}
 
 const denialWindow = 10 * time.Minute
+
+// This many failed storage calls within the window are more than a brief
+// fault.
+const (
+	storageRepeats = 3
+	storageWindow  = 5 * time.Minute
+)
 
 // New builds a hub and opens its audit chains.
 func New(ctx context.Context, opts Options) (*Hub, error) {
@@ -476,9 +486,14 @@ func (h *Hub) observeRefusals(next http.Handler) http.Handler {
 			Time: t.start.UTC(), Credential: t.known.CredentialID, Alias: t.known.Alias, Device: t.device, App: t.app,
 			Event: "request_refused", Path: r.URL.Path, Outcome: "unauthenticated",
 		})
-		// A client learns from a 401 that it is time to refresh, so a token
-		// that ran out is on record and is no cause for alarm.
-		if t.reason == "expired" {
+		// These are on record and are no cause for alarm. A client learns from
+		// a 401 where to sign in and when to refresh, and strangers try any
+		// public address.
+		switch t.reason {
+		case "missing", "unknown":
+			h.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "request_refused", slog.String("reason", t.reason), slog.String("address", address))
+			return
+		case "expired":
 			return
 		}
 		detail := map[string]string{"reason": t.reason, "endpoint": r.URL.Path}
@@ -507,6 +522,8 @@ func (h *Hub) recordSignIn(ctx context.Context, e oauth.Event) error {
 		outcome, kind = "ended", alert.BadCredential
 	case e.Kind == "signin" && e.Curator:
 		kind = alert.CuratorSignin
+	case e.Kind == "signin":
+		kind = alert.AgentSignin
 	}
 	detail := strings.TrimPrefix(e.Client+": "+e.Detail, ": ")
 	_, err := h.instance.Append(ctx, audit.Record{
@@ -528,15 +545,30 @@ func (h *Hub) recordSignIn(ctx context.Context, e oauth.Event) error {
 // another writer touched is the graver alert.
 func (h *Hub) StorageFailed(ctx context.Context, container string, err error) {
 	h.opts.Logger.LogAttrs(ctx, slog.LevelError, "storage_failure", slog.String("container", container), slog.String("error", err.Error()))
-	kind := alert.StorageFailure
+	kind, detail := alert.StorageFailure, map[string]string{"container": container}
 	if errors.Is(err, audit.ErrBroken) {
 		kind = alert.ChainBreak
+	} else if h.storageKeepsFailing() {
+		detail["reason"] = alert.ReasonRepeated
+		detail["detail"] = fmt.Sprintf("%d or more calls failed within %s", storageRepeats, storageWindow)
 	}
 	h.opts.Alerts.Notify(ctx, alert.Alert{
 		Kind:   kind,
 		Time:   h.opts.Now().UTC(),
-		Detail: map[string]string{"container": container},
+		Detail: detail,
 	})
+}
+
+// storageKeepsFailing notes a failed call, and reports whether it makes
+// storageRepeats of them within storageWindow, in any container.
+func (h *Hub) storageKeepsFailing() bool {
+	h.failing.Lock()
+	defer h.failing.Unlock()
+	now := h.opts.Now()
+	oldest := h.failures[0]
+	copy(h.failures[:], h.failures[1:])
+	h.failures[len(h.failures)-1] = now
+	return !oldest.IsZero() && now.Sub(oldest) <= storageWindow
 }
 
 func newRequestID() string {

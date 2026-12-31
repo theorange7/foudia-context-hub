@@ -317,10 +317,9 @@ func TestAddressBehindAHostsProxy(t *testing.T) {
 	for _, behind := range []bool{false, true} {
 		log := &syncBuffer{}
 		store := memory.New("instance")
-		rec := &alert.Recorder{}
 		h, err := server.New(t.Context(), server.Options{
 			Version: "test", Identity: identity.NewRegistry(store, nil), Instance: store, Spaces: map[string]storage.Store{"home": memory.New("home")},
-			Alerts: rec, Logger: slog.New(slog.NewJSONHandler(log, nil)), ClientAddressHeader: "Hub-Client-Address", BehindProxy: behind,
+			Alerts: &alert.Recorder{}, Logger: slog.New(slog.NewJSONHandler(log, nil)), ClientAddressHeader: "Hub-Client-Address", BehindProxy: behind,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -330,14 +329,36 @@ func TestAddressBehindAHostsProxy(t *testing.T) {
 		r.Header.Set("Hub-Client-Address", "203.0.113.9")
 		h.Handler().ServeHTTP(httptest.NewRecorder(), r)
 		want := map[bool]string{false: "10.0.0.1", true: "203.0.113.9"}[behind]
-		if a := rec.Alerts(); len(a) != 1 || a[0].Detail["address"] != want {
-			t.Errorf("behind=%v: %+v", behind, a)
+		if got := log.b.String(); !strings.Contains(got, `"reason":"missing","address":"`+want+`"`) {
+			t.Errorf("behind=%v: %s", behind, got)
 		}
 		log.lines(t)
 		w := httptest.NewRecorder()
 		h.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://localhost/healthz", nil))
 		if w.Code != http.StatusOK || w.Body.String() != "ok\n" || len(log.lines(t)) != 0 {
 			t.Errorf("healthz: %d", w.Code)
+		}
+	}
+}
+
+// One failed call is often a brief fault. Three within five minutes are not.
+func TestRepeatedStorageFailuresAreCritical(t *testing.T) {
+	m := newMonitored(t, server.Limits{}, nil)
+	fail := func() alert.Severity {
+		m.hub.StorageFailed(context.Background(), "home", errors.New("made-up fault"))
+		all := m.alerts.Alerts()
+		return alert.NewMessage("demo", all[len(all)-1]).Severity
+	}
+	for i, step := range []struct {
+		wait time.Duration
+		want alert.Severity
+	}{
+		{0, alert.Info}, {4 * time.Minute, alert.Info}, {2 * time.Minute, alert.Info}, // the first is 6 minutes old
+		{time.Minute, alert.Critical}, {time.Minute, alert.Critical}, {6 * time.Minute, alert.Info},
+	} {
+		m.pass(step.wait)
+		if got := fail(); got != step.want {
+			t.Errorf("failure %d is %s, want %s", i+1, got, step.want)
 		}
 	}
 }

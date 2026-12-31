@@ -207,8 +207,8 @@ func TestClientsSignInByEveryRoute(t *testing.T) {
 				}
 			}
 			// The first request carries no token, which is how a client finds
-			// out where to sign in.
-			want := strings.TrimSpace("bad_credential " + route.alerts)
+			// out where to sign in. It raises no alert.
+			want := strings.TrimSpace(route.alerts + " agent_signin")
 			if got := f.kinds(); got != want {
 				t.Errorf("alerts = %q, want %q", got, want)
 			}
@@ -235,7 +235,7 @@ func TestCuratorSignsInAtItsOwnEndpoint(t *testing.T) {
 	if _, err := cs.ListTools(context.Background(), nil); err != nil {
 		t.Error(err)
 	}
-	if !strings.Contains(f.kinds(), "curator_signin") {
+	if k := f.kinds(); !strings.Contains(k, "curator_signin") || strings.Contains(k, "agent_signin") {
 		t.Errorf("alerts = %q", f.kinds())
 	}
 	found := false

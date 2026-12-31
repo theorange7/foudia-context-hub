@@ -106,17 +106,23 @@ func TestAlertsReachTheChat(t *testing.T) {
 	out += m.ctl(ctl.ExitFailed, "alert-test", "--kind", "rate_spike")
 	tg.set(false)
 
-	// A real one, and a flood of it.
-	for range 20 {
-		resp, err := http.Post("http://"+m.addr+"/mcp", "application/json", strings.NewReader("{}"))
-		if err != nil {
-			t.Fatal(err)
+	// A real one, after the twentieth, and a flood of it. Requests with no
+	// token are on record only.
+	gone := m.enrol("--alias", "gone", "--grant", "read:home")
+	m.ctl(ctl.ExitOK, "revoke", "--credential", "gone")
+	for range 25 {
+		for _, token := range []string{gone.Token, ""} {
+			if code := m.status(token); code != http.StatusUnauthorized {
+				t.Fatalf("status = %d", code)
+			}
 		}
-		_ = resp.Body.Close()
 	}
 	stop() // the hub delivers what is queued before it exits
-	if n := tg.count("reason: missing"); n != 1 {
-		t.Errorf("20 requests with no token sent %d messages", n)
+	if n := tg.count("reason: revoked"); n != 1 {
+		t.Errorf("25 requests with a revoked token sent %d messages", n)
+	}
+	if n := tg.count("reason: missing"); n != 0 {
+		t.Errorf("requests with no token sent %d messages", n)
 	}
 	if strings.Contains(out, botToken) {
 		t.Error("hubctl printed the bot token")
@@ -158,5 +164,98 @@ func TestRestartLoopSendsOneAlert(t *testing.T) {
 	}
 	if n := tg.count("alert: lease_conflict"); n != 1 {
 		t.Errorf("three failed starts sent %d alerts", n)
+	}
+}
+
+func TestAlertsReachTheWebhook(t *testing.T) {
+	t.Parallel()
+	const key = "made-up-webhook-key"
+	var mu sync.Mutex
+	var got []map[string]any
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var in map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		got = append(got, in)
+	}))
+	t.Cleanup(hook.Close)
+	count := func(kind string) (n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, m := range got {
+			if m["alert"] == kind {
+				n++
+			}
+		}
+		return n
+	}
+	m, tg := newMachine(t), newTelegram(t)
+	m.buildHub()
+	m.ctl(ctl.ExitOK, m.init()...)
+	m.env["CLOUDFLARE_API_TOKEN"] = fakecloud.AdminToken
+	m.ctl(ctl.ExitOK, "provision")
+	m.stdin = botToken
+	m.ctl(ctl.ExitOK, "alerts", "--api", tg.URL, "--chat-id", "42")
+
+	before := m.files()
+	m.stdin = key
+	m.ctl(ctl.ExitRefused, "alerts", "--webhook-url", "http://hooks.example.com/x")
+	m.ctl(ctl.ExitUsage, "alerts", "--webhook-url", hook.URL, "--chat-id", "42")
+	m.ctl(ctl.ExitOK, "alerts", "--webhook-url", hook.URL, "--dry-run")
+	m.stdin = "Bearer " + key
+	m.ctl(ctl.ExitRefused, "alerts", "--webhook-url", hook.URL)
+	m.stdin = "another-made-up-key"
+	m.ctl(ctl.ExitFailed, "alerts", "--webhook-url", hook.URL)
+	if m.files() != before || len(got) != 0 {
+		t.Error("a refused webhook changed the config")
+	}
+	m.stdin = key + "\n"
+	out := m.ctl(ctl.ExitOK, "alerts", "--webhook-url", hook.URL)
+	secrets := func() string {
+		b, err := os.ReadFile(filepath.Join(m.dir, "secrets.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if s := secrets(); !strings.Contains(s, key) || strings.Contains(s, botToken) {
+		t.Error("the webhook did not take Telegram's place")
+	}
+	// The stored key stays with the address it was given for.
+	m.stdin = ""
+	m.ctl(ctl.ExitOK, "alerts", "--webhook-url", hook.URL)
+	m.ctl(ctl.ExitRefused, "alerts", "--webhook-url", hook.URL+"/other")
+
+	stop := m.start()
+	out += m.ctl(ctl.ExitOK, "alert-test")
+	stop()
+	for _, k := range alert.AllKinds {
+		if n := count(string(k)); n != 1 {
+			t.Errorf("%s arrived %d times", k, n)
+		}
+	}
+	m.cloud.Overwrite("context-hub-demo-space-home", "audit/0000000000000001.json", []byte(`{"seq":9}`))
+	m.ctl(ctl.ExitGap, "verify-log")
+	if count("chain_break") != 2 {
+		t.Error("verify-log sent no alert")
+	}
+	if strings.Contains(out, key) {
+		t.Error("hubctl printed the key")
+	}
+	m.ctl(ctl.ExitUsage, "alerts", "--key-on-host")
+	m.ctl(ctl.ExitOK, "alerts", "--webhook-url", hook.URL, "--key-on-host")
+	if strings.Contains(secrets(), key) {
+		t.Error("--key-on-host kept the key")
+	}
+	m.stdin = key
+	m.ctl(ctl.ExitOK, "alerts", "--webhook-url", hook.URL)
+	m.ctl(ctl.ExitOK, "alerts", "--off")
+	if strings.Contains(secrets(), key) {
+		t.Error("--off kept the key")
 	}
 }
