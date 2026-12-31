@@ -102,6 +102,7 @@ var commands = map[string]cmd{
 	"call":           {"send one admin request, for hubctl ui to reach a hosted hub", (*run).call},
 	"grant":          {"set or remove one grant", (*run).grant},
 	"revoke":         {"revoke one credential", (*run).revoke},
+	"logs":           {"show the hub's log, all of it or what matters for one alert", (*run).logs},
 	"connections":    {"show what has connected, from where and when", (*run).connections},
 	"pause":          {"refuse agents' writes", (*run).pause},
 	"resume":         {"accept writes again", (*run).resume},

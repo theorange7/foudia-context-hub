@@ -174,6 +174,19 @@ The first alert of a kind arrives at once. Repeats within ten minutes arrive as 
 
 A credential that passes its limit gets a 429 until the next minute. The numbers are in the `limits` section of `hub.json`. When refused requests come in a flood, the log has a line for each, and the audit chain has the first ones and a count of the rest.
 
+## Read the log
+
+```
+./hubctl logs
+./hubctl logs --at 22:51
+./hubctl logs --since 24h --alerts
+./hubctl logs --config <dir> --cloudflare deploy/cloudflare
+```
+
+This shows who asked for what, when, and how the hub answered. `--at` shows five minutes each side of a time, which suits a question about one alert. `--refused` keeps what the hub turned away, and `--agent` one agent's lines. `--json` prints whole lines for another program. The log holds no note text. Values such as an app's name come from the caller, so treat them as data.
+
+For a hosted hub it reads Cloudflare's logs through your Cloudflare sign-in, and does not wake the hub. Cloudflare keeps them for up to 7 days. The audit chains keep sign-ins, refusals and writes for good.
+
 ## Let clients sign in
 
 A headless agent uses a bearer token. An interactive client, such as a chat app, can send you through a browser instead. GitHub proves it is you, you pick the credential the client will act as, and the client gets short-lived tokens for it. Sign-in is off until you set it up.

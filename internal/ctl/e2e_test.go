@@ -386,6 +386,7 @@ func TestEveryDryRunPrintsAPlanAndChangesNothing(t *testing.T) {
 		"apps":           {},
 		"disconnect":     nil, // checked in TestOwnerChangesAnAgent, where an app is signed in
 		"connections":    {},
+		"logs":           {"--file", "hub.log"},
 		"pause":          {},
 		"resume":         {},
 		"history":        {"--space", "home", "--path", "plan.md"},

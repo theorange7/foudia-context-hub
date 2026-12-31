@@ -58,14 +58,10 @@ func (r *run) ui() func(context.Context) error {
 			at += " and " + opts.PublicURL
 		}
 		if *hosted != "" {
-			if c.PublicURL == "" || c.Storage.AccountID == "" {
-				return refused("the config at %s is not a hosted hub's: it needs public_url and account_id", r.dir)
+			h, err := r.hosted(*hosted)
+			if err != nil {
+				return err
 			}
-			dir, err := filepath.Abs(*hosted)
-			if err != nil || !exists(filepath.Join(dir, "cloudflare.config.ts")) {
-				return refused("%s holds no cloudflare.config.ts. Name the repo's deploy/cloudflare directory", *hosted)
-			}
-			h := &hostedHub{dir: dir, account: c.Storage.AccountID, address: c.Issuer(), http: r.HTTP}
 			opts.Where, opts.Send = "hosted at "+c.Issuer(), h.send
 		}
 		if r.dryRun {
@@ -151,6 +147,22 @@ type hostedHub struct {
 	woken    time.Time
 }
 
+// hosted returns the hub that the config describes and dir deploys.
+func (r *run) hosted(dir string) (*hostedHub, error) {
+	c, err := r.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if c.PublicURL == "" || c.Storage.AccountID == "" {
+		return nil, refused("the config at %s is not a hosted hub's: it needs public_url and account_id", r.dir)
+	}
+	full, err := filepath.Abs(dir)
+	if err != nil || !exists(filepath.Join(full, "cloudflare.config.ts")) {
+		return nil, refused("%s holds no cloudflare.config.ts. Name the repo's deploy/cloudflare directory", dir)
+	}
+	return &hostedHub{dir: full, account: c.Storage.AccountID, address: c.Issuer(), http: r.HTTP}, nil
+}
+
 // wakeEvery is how often the hub is asked to stay up. It sleeps after 45
 // minutes, and an ssh command does not count as use.
 const wakeEvery = time.Minute
@@ -233,31 +245,39 @@ func (h *hostedHub) call(ctx context.Context, command string, body []byte) (*cal
 	return nil, cmp.Or(err, errors.New("the hosted hub gave no answer. It may run an older version than this hubctl"))
 }
 
-// find looks up the one running container.
-func (h *hostedHub) find(ctx context.Context) (string, error) {
+// app looks up the container application's ID.
+func (h *hostedHub) app(ctx context.Context) (string, error) {
 	var apps []struct{ ID, Name string }
 	if err := h.list(ctx, &apps, "containers", "applications", "list"); err != nil {
 		return "", err
 	}
 	for _, app := range apps {
-		if app.Name != containerApp || !idPattern.MatchString(app.ID) {
-			continue
+		if app.Name == containerApp && idPattern.MatchString(app.ID) {
+			return app.ID, nil
 		}
-		var running []struct {
-			ID     string
-			Status struct{ State string }
-		}
-		if err := h.list(ctx, &running, "containers", "applications", "instances", "list", "--application-id", app.ID, "--state", "active"); err != nil {
-			return "", err
-		}
-		for _, in := range running {
-			if in.Status.State == "running" && idPattern.MatchString(in.ID) {
-				return in.ID, nil
-			}
-		}
-		return "", errors.New("the hosted hub has no running container")
 	}
 	return "", fmt.Errorf("the Cloudflare account has no container application named %s", containerApp)
+}
+
+// find looks up the one running container.
+func (h *hostedHub) find(ctx context.Context) (string, error) {
+	app, err := h.app(ctx)
+	if err != nil {
+		return "", err
+	}
+	var running []struct {
+		ID     string
+		Status struct{ State string }
+	}
+	if err := h.list(ctx, &running, "containers", "applications", "instances", "list", "--application-id", app, "--state", "active"); err != nil {
+		return "", err
+	}
+	for _, in := range running {
+		if in.Status.State == "running" && idPattern.MatchString(in.ID) {
+			return in.ID, nil
+		}
+	}
+	return "", errors.New("the hosted hub has no running container")
 }
 
 func (h *hostedHub) list(ctx context.Context, into any, args ...string) error {
