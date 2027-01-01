@@ -1,0 +1,68 @@
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#1d2420, #e6e9e4);
+  --quiet: light-dark(#5d6761, #9aa59e);
+  --ground: light-dark(#f4f5f1, #151917);
+  --sheet: light-dark(#ffffff, #1e2421);
+  --line: light-dark(#d9ddd5, #343d38);
+  --accent: light-dark(#1f6b4c, #7cc9a4);
+  --on-accent: light-dark(#ffffff, #10201a);
+  --stop: light-dark(#a3311f, #f0937f);
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 60rem; padding: 2rem 1.25rem 4rem; background: var(--ground); color: var(--ink); font: 1rem/1.5 system-ui, sans-serif; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 1.5rem; line-height: 1.25; overflow-wrap: anywhere; }
+h2 { font-size: 1.125rem; margin: 2.5rem 0 .75rem; }
+h3 { font-size: 1.125rem; overflow-wrap: anywhere; }
+code { font: .875em ui-monospace, monospace; overflow-wrap: anywhere; }
+header, .head { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: flex-start; justify-content: space-between; }
+.head.part { align-items: center; margin: 2.5rem 0 .75rem; }
+.head.part h2 { margin: 0; }
+.head > :first-child, header > :first-child { flex: 1 1 16rem; min-width: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.quiet, #where { color: var(--quiet); overflow-wrap: anywhere; }
+.small { font-size: .875rem; }
+#notice { margin-top: 1rem; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--sheet); }
+#notice.bad, .bad { color: var(--stop); }
+
+button, select, input { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: .375rem; background: var(--sheet); padding: .375rem .75rem; min-height: 2.25rem; }
+button { cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--quiet); }
+button:disabled, select:disabled { opacity: .55; cursor: default; }
+.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.stop { color: var(--stop); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.agent { background: var(--sheet); border: 1px solid var(--line); border-radius: .75rem; margin-bottom: 1rem; }
+.agent > .head { padding: 1rem 1.25rem; }
+.entry { border-top: 1px solid var(--line); padding: 1rem 1.25rem; }
+.entry h4 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.rows { list-style: none; margin: .75rem 0; padding: 0; }
+.rows li { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; justify-content: space-between; padding: .375rem 0; }
+.rows li > :first-child { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.rows li > .steps { flex: 1 1 100%; }
+.steps summary { margin-top: .25rem; }
+.steps ol { margin: .5rem 0; padding-left: 1.25rem; }
+.steps ol li { display: list-item; }
+.rows.apps { margin-top: .125rem; margin-bottom: 0; }
+.rows li.under { padding-left: 1.25rem; }
+.spaces { background: var(--sheet); border: 1px solid var(--line); border-radius: .75rem; margin: 0; padding: .5rem 1.25rem; }
+.spaces li + li { border-top: 1px solid var(--line); }
+summary { cursor: pointer; margin-top: 2rem; color: var(--quiet); }
+
+dialog { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; border: 1px solid var(--line); border-radius: .75rem; padding: 1.5rem; background: var(--sheet); color: var(--ink); }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog h2 { margin: 0 0 1rem; }
+dialog label, dialog fieldset { display: block; margin: 0 0 1rem; }
+dialog label > input:not([type=radio]) { display: block; width: 100%; margin-top: .25rem; }
+fieldset { border: 1px solid var(--line); border-radius: .5rem; padding: .5rem 1rem .75rem; }
+fieldset label { margin: .5rem 0 0; }
+fieldset label:has(select) { display: flex; gap: 1rem; align-items: center; justify-content: space-between; overflow-wrap: anywhere; }
+input[type=radio] { min-height: 0; margin: 0 .5rem 0 0; }
+dialog .actions { justify-content: flex-end; margin-top: 1.25rem; }
+.steps { margin: 0; padding: 0; list-style: none; }
+.steps li { padding: .5rem 0; overflow-wrap: anywhere; }
+.steps li + li { border-top: 1px solid var(--line); }
+.token { display: block; padding: .75rem; margin: .75rem 0; border: 1px solid var(--line); border-radius: .5rem; background: var(--ground); user-select: all; }
+@media (max-width: 30rem) { dialog .actions button { flex: 1; } }

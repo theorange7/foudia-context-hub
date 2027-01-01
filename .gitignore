@@ -1,0 +1,10 @@
+# Binaries
+/hub
+/hubctl
+/dist/
+
+# Local config and secrets. Instance data never lives in this repo.
+.env
+*.local
+/dev/
+/docs/decisions.md
